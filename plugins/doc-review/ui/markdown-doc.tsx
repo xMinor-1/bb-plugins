@@ -28,6 +28,7 @@ import {
   findQuoteRange,
   setHighlights,
 } from "./text-ranges";
+import { rewriteWikiLinks, wikiTargetFromHref } from "./wiki-links";
 
 const messages = defineMessages({ empty: "This file is empty." }, { empty: "Файл пустой." });
 
@@ -91,9 +92,11 @@ export function MarkdownDoc({
   pendingRange,
   composer,
   composerPoint,
+  headingRequest,
   onRequestComment,
   onSelectComment,
   onDetached,
+  onOpenWiki,
 }: {
   instanceId: string;
   content: string;
@@ -109,9 +112,12 @@ export function MarkdownDoc({
   pendingRange: Range | null;
   composer: ReactNode;
   composerPoint: Point | null;
+  /** A wikilink heading to reveal after navigation, including repeated requests. */
+  headingRequest: { heading: string | null; nonce: number };
   onRequestComment: (anchor: Anchor, point: Point, range: Range) => void;
   onSelectComment: (id: string) => void;
   onDetached: (ids: Set<string>) => void;
+  onOpenWiki: (target: string, heading: string | null) => void;
 }) {
   const t = useMessages(messages);
   const words = useMessages(countWords);
@@ -119,7 +125,9 @@ export function MarkdownDoc({
   const blocks = useMemo(() => {
     return splitBlocks(content).map((block) => ({
       ...block,
-      markdown: rewriteImages(block.markdown, assetBaseUrl),
+      // Only the rendered copy changes; sourceLines below still refers to the
+      // original file, preserving line anchors and quote mapping.
+      markdown: rewriteImages(rewriteWikiLinks(block.markdown), assetBaseUrl),
     }));
   }, [content, assetBaseUrl]);
   const sourceLines = useMemo(() => content.replace(/\r\n?/g, "\n").split("\n"), [content]);
@@ -335,7 +343,15 @@ export function MarkdownDoc({
     const element = root.current;
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
     const href = link?.getAttribute("href") ?? "";
-    if (!element || !link || !element.contains(link) || !href.startsWith("#")) return;
+    if (!element || !link || !element.contains(link)) return;
+    const wiki = wikiTargetFromHref(href);
+    if (wiki) {
+      event.preventDefault();
+      event.stopPropagation();
+      onOpenWiki(wiki.target, wiki.heading);
+      return;
+    }
+    if (!href.startsWith("#")) return;
     event.preventDefault();
     event.stopPropagation();
     let id = href.slice(1);
@@ -349,6 +365,23 @@ export function MarkdownDoc({
     const target = byId ?? headings[findHeading(href, headings.map((heading) => heading.textContent ?? ""))];
     target?.scrollIntoView({ block: "start", behavior: "smooth" });
   };
+
+  // The target document mounts before its content has painted. Resolve its
+  // heading on the next frame; the nonce also handles opening the same heading
+  // twice or navigating to another heading in the same document.
+  useEffect(() => {
+    const fragment = headingRequest.heading;
+    if (!fragment) return;
+    const frame = requestAnimationFrame(() => {
+      const element = root.current;
+      if (!element) return;
+      const headings = [...element.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")];
+      const byId = element.querySelector<HTMLElement>(`[id="${CSS.escape(fragment)}"]`);
+      const target = byId ?? headings[findHeading(`#${fragment}`, headings.map((heading) => heading.textContent ?? ""))];
+      target?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [headingRequest.nonce, headingRequest.heading, blocks]);
 
   // Under the comment sheet, room below the text lets its last lines scroll into view.
   const covered = coveredBottom > 0 ? Math.round((scroller.current?.clientHeight ?? 0) * coveredBottom) : 0;

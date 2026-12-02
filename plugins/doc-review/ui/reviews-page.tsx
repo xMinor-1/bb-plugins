@@ -2,6 +2,7 @@
 // recent files, a folder browser, a field to open any file by path, and a
 // full-page view of one file.
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { toast } from "sonner";
 import {
   useBbNavigate,
   useRealtime,
@@ -17,6 +18,7 @@ import type { RecentDocument } from "../src/contract";
 import { docKindFor, type ReviewDoc } from "../src/types";
 import { Workspace } from "./review-opener";
 import { errorText, useDocVersion, useReviewRpc } from "./use-review";
+import { useWikiNavigation } from "./wiki-navigation";
 
 export const PANEL_PATH = "doc-review";
 
@@ -47,6 +49,7 @@ const messages = defineMessages(
     pathPlaceholder: "/absolute/path/to/file.docx",
     fileToOpen: "File to open",
     open: "Open",
+    couldNotOpenWiki: (reason: string) => `Could not open this note: ${reason}`,
     withComments: "With comments",
     recent: "Recent",
     clear: "Clear",
@@ -67,6 +70,7 @@ const messages = defineMessages(
     pathPlaceholder: "/полный/путь/к/файлу.docx",
     fileToOpen: "Какой файл открыть",
     open: "Открыть",
+    couldNotOpenWiki: (reason: string) => `Не удалось открыть заметку: ${reason}`,
     withComments: "С комментариями",
     recent: "Недавние",
     clear: "Очистить",
@@ -342,6 +346,13 @@ function DocPage({ docId }: { docId: string }) {
   const [doc, setDoc] = useState<ReviewDoc | null>(null);
   const [error, setError] = useState<string | null>(null);
   useDocVersion(doc, setDoc);
+  const onWikiError = useCallback((cause: unknown) => toast.error(t.couldNotOpenWiki(errorText(cause))), [t]);
+  const { headingRequest, canNavigateBack, openWiki, navigateBack } = useWikiNavigation({
+    doc,
+    setDoc,
+    resetKey: docId,
+    onError: onWikiError,
+  });
 
   useEffect(() => {
     let alive = true;
@@ -387,7 +398,16 @@ function DocPage({ docId }: { docId: string }) {
         <span className="min-w-0 truncate text-xs text-muted-foreground">{doc.absPath}</span>
       </div>
       <div className="min-h-0 flex-1">
-        <Workspace doc={doc} source={HOST_SOURCE} />
+        <Workspace
+          key={doc.id}
+          doc={doc}
+          source={HOST_SOURCE}
+          rootPath={null}
+          headingRequest={headingRequest}
+          canNavigateBack={canNavigateBack}
+          onNavigateBack={navigateBack}
+          onOpenWiki={(target, heading) => void openWiki(target, heading)}
+        />
       </div>
     </div>
   );

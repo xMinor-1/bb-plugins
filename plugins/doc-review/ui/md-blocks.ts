@@ -190,9 +190,23 @@ export function findHeading(fragment: string, headings: readonly string[]): numb
  * opener's relative path taken off its end. Null when they do not line up.
  */
 export function documentRoot(absPath: string, relativePath: string): string | null {
-  const relative = relativePath.replace(/^\.?\/+/, "").replace(/\/+$/, "");
+  const absolute = absPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const relative = relativePath.replace(/\\/g, "/").replace(/^\.?\/+/, "").replace(/\/+$/, "");
   if (!relative) return null;
-  if (absPath === `/${relative}`) return "/";
-  if (!absPath.endsWith(`/${relative}`)) return null;
-  return absPath.slice(0, absPath.length - relative.length - 1) || "/";
+  if (absolute === `/${relative}`) return "/";
+  const suffix = `/${relative}`;
+  const windows = /^[a-z]:\//i.test(absolute);
+  if (!(windows ? absolute.toLowerCase().endsWith(suffix.toLowerCase()) : absolute.endsWith(suffix))) return null;
+  return absolute.slice(0, absolute.length - relative.length - 1) || "/";
+}
+
+/** A document path relative to a known opener root, with Windows separators normalized. */
+export function documentRelativePath(absPath: string, rootPath: string): string | null {
+  const absolute = absPath.replace(/\\/g, "/");
+  const root = rootPath.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  if (root === "/") return absolute.startsWith("/") ? absolute.slice(1) : null;
+  const prefix = `${root}/`;
+  const windows = /^[a-z]:\//i.test(absolute) && /^[a-z]:\//i.test(root);
+  const matches = windows ? absolute.toLowerCase().startsWith(prefix.toLowerCase()) : absolute.startsWith(prefix);
+  return matches ? absolute.slice(prefix.length) : null;
 }

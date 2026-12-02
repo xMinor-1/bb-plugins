@@ -41,6 +41,14 @@ converts once and reopens at once.
 
 ## Reading pages
 
+In a local Markdown note, click a wikilink such as `[[Design]]` or
+`[[Projects/Design#Decisions|design decisions]]` to open the target. From a
+file tab, BB opens or selects the target file's tab. Its eye button opens
+BB's own preview of that file. Doc Review attaches comments to the open file.
+Use **Back to previous note** to return. Inside an Obsidian vault, a path starts
+at the vault root. Outside a vault, a note name can open a Markdown file
+in the same folder. A missing target leaves the current note open.
+
 - **Zoom:** the bar in the corner (100% fits the width), Ctrl or Cmd with
   the scroll wheel, or a pinch on a trackpad or touch screen. The zoom stays
   anchored where you point, and pages re-render at the resolution it needs.

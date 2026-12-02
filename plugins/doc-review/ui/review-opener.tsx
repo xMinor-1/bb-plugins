@@ -14,6 +14,7 @@ import { toast } from "sonner";
 import {
   useBbContext,
   useBbNavigate,
+  type ExperimentalLiveFileTarget,
   type PluginFileOpenerProps,
   type PluginFileOpenerSource,
 } from "@get-bb/plugin-sdk/app";
@@ -47,11 +48,13 @@ import { HtmlDoc } from "./html-doc";
 import { htmlFileLink } from "./html-links";
 import { MarkdownDoc, type MarkdownDocument, type Point } from "./markdown-doc";
 import { documentRoot } from "./md-blocks";
+import { fileTargetFor } from "./file-target";
 import { PagesDoc, type PageMode } from "./pages-doc";
 import { DownloadMenu, SharedBanner, useShared } from "./share-ui";
 import { SheetDoc } from "./sheet-doc";
 import { countWords, placeWords } from "./labels";
 import { errorText, rawErrorText, useComments, useReviewDoc, useReviewRpc } from "./use-review";
+import { useFileWikiNavigation } from "./wiki-navigation";
 
 /** Below this panel width the comment list becomes a bottom sheet. */
 const WIDE_MIN_PX = 760;
@@ -138,7 +141,10 @@ const messages = defineMessages(
     commentsTitle: "Comments",
     closeComments: "Close comments",
     backToReview: "Back to review",
+    backToPreviousNote: "Back to previous note",
     couldNotOpen: (reason: string) => `Doc Review could not open this file: ${reason}`,
+    couldNotOpenWiki: (reason: string) => `Could not open this note: ${reason}`,
+    finishCommentBeforeNavigation: "Save or cancel the open comment before leaving this note.",
     linkOutside: "This link points outside the document's folder, so Doc Review does not open it.",
     linkNotOpened: "bb could not open this file in its preview.",
   },
@@ -207,7 +213,10 @@ const messages = defineMessages(
     commentsTitle: "Комментарии",
     closeComments: "Закрыть комментарии",
     backToReview: "Назад к ревью",
+    backToPreviousNote: "Назад к предыдущей заметке",
     couldNotOpen: (reason) => `Doc Review не смог открыть файл: ${reason}`,
+    couldNotOpenWiki: (reason) => `Не удалось открыть заметку: ${reason}`,
+    finishCommentBeforeNavigation: "Сохраните или отмените открытый комментарий перед переходом.",
     linkOutside: "Ссылка ведёт за пределы папки документа, Doc Review её не открывает.",
     linkNotOpened: "bb не смог открыть этот файл в просмотре.",
   },
@@ -455,35 +464,32 @@ function SendMenu({
 function linkDocumentFor(
   doc: ReviewDoc,
   source: PluginFileOpenerSource,
-  path: string | undefined,
+  rootPath: string | null,
   threadId: string | null,
 ): MarkdownDocument {
-  const rootPath = path ? documentRoot(doc.absPath, path) : null;
   if (!rootPath || !threadId) return undefined;
-  const relative = doc.absPath.slice(rootPath === "/" ? 1 : rootPath.length + 1);
-  if (source.kind === "workspace" && source.environmentId) {
-    return { threadId, rootPath, target: { kind: "workspace", environmentId: source.environmentId, path: relative } };
-  }
-  if (source.kind === "thread-storage" && source.threadId) {
-    return {
-      threadId: source.threadId,
-      rootPath,
-      target: { kind: "thread-storage", threadId: source.threadId, path: relative },
-    };
-  }
-  return undefined;
+  const target = fileTargetFor(doc.absPath, doc.previewHostId, source, rootPath);
+  return target && target.kind !== "host" ? { threadId, rootPath, target } : undefined;
 }
 
 export function Workspace({
   doc,
   source,
-  path,
+  rootPath,
+  headingRequest,
+  canNavigateBack,
+  onNavigateBack,
+  onOpenWiki,
   onShowOriginal,
 }: {
   doc: ReviewDoc;
   source: PluginFileOpenerSource;
-  /** The opener's path, relative to the source's root. */
-  path?: string;
+  /** Stable root established by the file opener before wikilink navigation. */
+  rootPath: string | null;
+  headingRequest: { heading: string | null; nonce: number };
+  canNavigateBack: boolean;
+  onNavigateBack: () => void;
+  onOpenWiki: (target: string, heading: string | null) => void;
   /** Absent where bb's own preview is not available. */
   onShowOriginal?: () => void;
 }) {
@@ -496,8 +502,8 @@ export function Workspace({
   const threadId = context.threadId ?? source.threadId ?? null;
   // Keyed on values: a new object would re-render every Markdown block.
   const linkDocument = useMemo(
-    () => linkDocumentFor(doc, source, path, threadId),
-    [doc.absPath, source.kind, source.environmentId, source.threadId, path, threadId], // eslint-disable-line react-hooks/exhaustive-deps
+    () => linkDocumentFor(doc, source, rootPath, threadId),
+    [doc.absPath, source.kind, source.environmentId, source.threadId, rootPath, threadId], // eslint-disable-line react-hooks/exhaustive-deps
   );
   // A relative link on an HTML page opens in bb's file preview. The page's
   // own scripts can post the same message, so the path stays inside the
@@ -515,18 +521,7 @@ export function Workspace({
         toast.error(words.linkOutside);
         return;
       }
-      const rootPath = linkDocument?.rootPath ?? null;
-      const prefix = rootPath === "/" ? "/" : `${rootPath ?? ""}/`;
-      const relative = rootPath !== null && link.path.startsWith(prefix) ? link.path.slice(prefix.length) : null;
-      const shared = linkDocument?.target;
-      const target =
-        relative !== null && shared?.kind === "workspace"
-          ? { kind: "workspace" as const, environmentId: shared.environmentId, path: relative }
-          : relative !== null && shared?.kind === "thread-storage"
-            ? { kind: "thread-storage" as const, threadId: shared.threadId, path: relative }
-            : doc.previewHostId
-              ? { kind: "host" as const, hostId: doc.previewHostId, path: link.path }
-              : null;
+      const target = fileTargetFor(link.path, doc.previewHostId, source, linkDocument?.rootPath ?? null);
       // Older bb builds have no file preview to open.
       const opened =
         target !== null &&
@@ -536,7 +531,7 @@ export function Workspace({
         toast.error(words.linkNotOpened);
       }
     },
-    [doc.absPath, doc.previewHostId, linkDocument, navigate],
+    [doc.absPath, doc.previewHostId, source, linkDocument, navigate],
   );
   const instanceId = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -581,6 +576,24 @@ export function Workspace({
   const coveredBottom = !wide && listOpen ? SHEET_SHARE : 0;
   const drafts = list.filter((comment) => comment.status === "draft");
   const needsYou = list.filter((comment) => comment.status === "replied").length;
+
+  const openWikiSafely = useCallback(
+    (target: string, heading: string | null) => {
+      if (pending) {
+        toast.warning(messagesNow(messages).finishCommentBeforeNavigation);
+        return;
+      }
+      onOpenWiki(target, heading);
+    },
+    [onOpenWiki, pending],
+  );
+  const navigateBackSafely = useCallback(() => {
+    if (pending) {
+      toast.warning(messagesNow(messages).finishCommentBeforeNavigation);
+      return;
+    }
+    onNavigateBack();
+  }, [onNavigateBack, pending]);
 
   const onDetached = useCallback((ids: Set<string>) => {
     setDetached((current) =>
@@ -873,9 +886,11 @@ export function Workspace({
       pendingRange={pending?.range ?? null}
       composer={composer}
       composerPoint={pending?.point ?? null}
+      headingRequest={headingRequest}
       onRequestComment={requestComment}
       onSelectComment={selectFromDoc}
       onDetached={onDetached}
+      onOpenWiki={openWikiSafely}
     />
   ) : (
     <PagesDoc
@@ -909,6 +924,18 @@ export function Workspace({
   return (
     <div ref={root} className="relative flex h-full min-h-0 flex-col bg-background">
       <div className={cn("flex shrink-0 items-center border-b border-border py-2", compact ? "gap-1 px-2" : "gap-2 px-3")}>
+        {canNavigateBack ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8 shrink-0"
+            aria-label={t.backToPreviousNote}
+            onClick={navigateBackSafely}
+          >
+            <Icon name="ArrowLeft" className="size-4" />
+          </Button>
+        ) : null}
         {hasModes ? (
           <div className="flex rounded-md border border-border p-0.5" role="group" aria-label={t.selectionMode}>
             {(["text", "area", "draw"] as const).map((value) => {
@@ -1093,7 +1120,31 @@ export function Workspace({
 export function ReviewOpener({ path, source, Original }: PluginFileOpenerProps) {
   const t = useMessages(messages);
   const { doc, error } = useReviewDoc(path, source);
+  const context = useBbContext();
+  const navigate = useBbNavigate();
   const [original, setOriginal] = useState(false);
+  const onWikiError = useCallback(
+    (cause: unknown) => toast.error(messagesNow(messages).couldNotOpenWiki(errorText(cause))),
+    [],
+  );
+  const rootPath = doc ? documentRoot(doc.absPath, path) : null;
+  const targetFor = useCallback(
+    (file: ReviewDoc) => fileTargetFor(file.absPath, file.previewHostId, source, rootPath),
+    [source, rootPath],
+  );
+  const openFile = useCallback(
+    (target: ExperimentalLiveFileTarget) => navigate.experimental_openFilePreview?.({ target, location: null }) ?? false,
+    [navigate],
+  );
+  const { headingRequest, canNavigateBack, openWiki, navigateBack } = useFileWikiNavigation({
+    doc,
+    scope: JSON.stringify([context.threadId ?? source.threadId, context.projectId ?? source.projectId]),
+    targetFor,
+    openFile,
+    onError: onWikiError,
+  });
+  useEffect(() => setOriginal(false), [path, doc?.id, headingRequest.nonce]);
+
   const back = useMemo(
     () => (
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
@@ -1129,5 +1180,17 @@ export function ReviewOpener({ path, source, Original }: PluginFileOpenerProps) 
       </Centered>
     );
   }
-  return <Workspace doc={doc} source={source} path={path} onShowOriginal={() => setOriginal(true)} />;
+  return (
+    <Workspace
+      key={doc.id}
+      doc={doc}
+      source={source}
+      rootPath={rootPath}
+      headingRequest={headingRequest}
+      canNavigateBack={canNavigateBack}
+      onNavigateBack={navigateBack}
+      onOpenWiki={(target, heading) => void openWiki(target, heading)}
+      onShowOriginal={() => setOriginal(true)}
+    />
+  );
 }
