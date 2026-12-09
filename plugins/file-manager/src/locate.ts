@@ -24,6 +24,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import type { ThreadWorkspaceReason } from "../contract";
 import { fmError, isFileManagerError } from "./errors";
+import { locateRemoteFile } from "./remote";
 import { assertInside, getRoot, isInside, normalize, resolveExisting } from "./root";
 
 export interface FileOpenerSource {
@@ -49,6 +50,8 @@ export interface LocateFileOutput {
   exists: boolean;
   /** True when the link named a directory that exists. */
   isDirectory: boolean;
+  /** Connected host the paths belong to; absent for this machine. */
+  hostId?: string;
   /**
    * What to type into the filter when the target is missing: the longest
    * literal run of a glob-ish name (`*-otlozhena-2026-08-25.md` →
@@ -77,32 +80,46 @@ function globMatchHint(name: string): string | null {
  * Shared by both questions this module answers — a workspace file link and a
  * thread's own folder resolve through exactly the same SDK call.
  */
-async function environmentCheckoutPath(
+async function environmentCheckout(
   bb: BbPluginApi,
   environmentId: string,
-): Promise<string | null> {
+): Promise<{ hostId: string | null; path: string } | null> {
   const environment = await bb.sdk.environments.get({ environmentId });
-  return environment.path === null || environment.path === "" ? null : environment.path;
+  if (environment.path === null || environment.path === "") return null;
+  return { hostId: environment.hostId ?? null, path: environment.path };
+}
+
+/** True when `hostId` names a connected host, not the machine this plugin reads. */
+async function isRemoteHost(
+  hostId: string | null,
+  primaryHostId: () => Promise<string | null>,
+): Promise<boolean> {
+  if (hostId === null) return false;
+  const primary = await primaryHostId();
+  return primary !== null && hostId !== primary;
 }
 
 /**
- * Absolute path for an opener's `(path, source)` pair.
+ * The folder an opener's path is relative to, and the host it lives on.
  *
  * Workspace paths are worktree-relative, thread-storage paths are relative to
- * the thread's storage root, and host paths are already absolute.
+ * the thread's storage root, and host paths are already absolute (`base` null).
  */
-async function toAbsolutePath(bb: BbPluginApi, input: LocateFileInput): Promise<string> {
+async function linkBase(
+  bb: BbPluginApi,
+  input: LocateFileInput,
+): Promise<{ hostId: string | null; base: string | null }> {
   const { source } = input;
 
   if (source.kind === "workspace") {
     if (source.environmentId === null) {
       throw fmError("unsupported", "this workspace file has no environment");
     }
-    const checkout = await environmentCheckoutPath(bb, source.environmentId);
+    const checkout = await environmentCheckout(bb, source.environmentId);
     if (checkout === null) {
       throw fmError("unsupported", "this environment has no checkout on disk yet");
     }
-    return path.resolve(checkout, input.path);
+    return { hostId: checkout.hostId, base: checkout.path };
   }
 
   if (source.kind === "thread-storage") {
@@ -114,13 +131,13 @@ async function toAbsolutePath(bb: BbPluginApi, input: LocateFileInput): Promise<
     // way this used to ask, is refused since bb 0.43 ("At least one path kind
     // must be included"), which broke every thread-storage link.
     const storage = await bb.sdk.threads.storageLocation({ threadId: source.threadId });
-    return path.resolve(storage.storageRootPath, input.path);
+    return { hostId: storage.hostId ?? null, base: storage.storageRootPath };
   }
 
   // A host path is absolute by contract. A relative one would otherwise land
   // against the server process's cwd — `normalize()` resolves it under the
   // root instead, which is the only base this plugin has any business using.
-  return input.path;
+  return { hostId: null, base: null };
 }
 
 /** The nearest ancestor that exists and is a directory, root included. */
@@ -147,8 +164,16 @@ async function nearestExistingDir(startFrom: string): Promise<string> {
 export async function locateFile(
   bb: BbPluginApi,
   input: LocateFileInput,
+  primaryHostId: () => Promise<string | null> = async () => null,
 ): Promise<LocateFileOutput> {
-  const absolute = normalize(await toAbsolutePath(bb, input));
+  const { hostId, base } = await linkBase(bb, input);
+  if (base !== null && hostId !== null && (await isRemoteHost(hostId, primaryHostId))) {
+    // Another machine's path: resolving it with this OS's `path` would turn
+    // `/srv/x` into `C:\srv\x` on Windows, or read the wrong disk on Linux.
+    const remote = await locateRemoteFile(bb, primaryHostId, hostId, base, input.path);
+    return { ...remote, matchHint: remote.exists ? null : globMatchHint(remote.name), hostId };
+  }
+  const absolute = normalize(base === null ? input.path : path.resolve(base, input.path));
   // Lexical first, so a path that is plainly outside the root never reaches
   // the filesystem — the same order §6 uses everywhere else.
   assertInside(absolute);
@@ -222,15 +247,22 @@ export interface ThreadWorkspaceOutput {
 export async function resolveThreadWorkspace(
   bb: BbPluginApi,
   input: ThreadWorkspaceInput,
+  primaryHostId: () => Promise<string | null> = async () => null,
 ): Promise<ThreadWorkspaceOutput> {
   const thread = await bb.sdk.threads.get({ threadId: input.threadId });
   if (thread.environmentId === null) {
     return { path: null, insideRoot: false, reason: "no_environment" };
   }
 
-  const checkout = await environmentCheckoutPath(bb, thread.environmentId);
-  if (checkout === null) {
+  const environment = await environmentCheckout(bb, thread.environmentId);
+  if (environment === null) {
     return { path: null, insideRoot: false, reason: "no_checkout" };
+  }
+  const checkout = environment.path;
+  if (await isRemoteHost(environment.hostId, primaryHostId)) {
+    // Not on this machine's disk, so never realpath it here: that would probe
+    // a same-named local folder, or on Windows a `C:\`-prefixed one.
+    return { path: checkout, insideRoot: false, reason: "outside_root" };
   }
 
   // §6's order, done by hand rather than through resolveExisting: realpath

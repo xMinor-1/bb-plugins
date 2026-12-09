@@ -801,6 +801,8 @@ export const fileManagerContract = defineRpcContract({
       isDirectory: z.boolean(),
       /** Filter text for a missing glob-ish name, else null. */
       matchHint: z.string().nullable(),
+      /** Connected host the paths belong to (open with `remoteDirectory`); absent for this machine. */
+      hostId: z.string().optional(),
     }),
   },
 

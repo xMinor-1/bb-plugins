@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { isFileManagerError } from "../../src/errors";
-import { locateFile, type FileOpenerSource } from "../../src/locate";
+import { locateFile, resolveThreadWorkspace, type FileOpenerSource } from "../../src/locate";
 import { initRoot } from "../../src/root";
 
 let root = "";
@@ -230,5 +230,109 @@ describe("locateFile", () => {
     expect(located.name).toBe("shot.png");
     expect(located.exists).toBe(true);
     expect(bb.sdk.threads.storageLocation).toHaveBeenCalledWith({ threadId: "thr_1" });
+  });
+});
+
+describe("locateFile on a connected host", () => {
+  const CHECKOUT = "/sdb-disk/src/unreal/smash-cars";
+  const WORKSPACE: FileOpenerSource = {
+    kind: "workspace",
+    threadId: "thr_1",
+    environmentId: "env_1",
+    projectId: null,
+  };
+
+  /** A POSIX checkout on host "gpu" while this server's own host is "local". */
+  function remoteBb(maxPermissionMode: "full" | "auto" = "full") {
+    const directory = vi.fn(async ({ path: folder }: { hostId: string; path?: string }) => {
+      if (folder === undefined) return { directory: "/home/dev", entries: [], parent: "/home" };
+      if (folder === CHECKOUT) {
+        return {
+          directory: CHECKOUT,
+          entries: [
+            { name: "AGENTS.md", path: `${CHECKOUT}/AGENTS.md`, kind: "file" },
+            { name: "Source", path: `${CHECKOUT}/Source`, kind: "directory" },
+          ],
+          parent: "/sdb-disk/src/unreal",
+        };
+      }
+      if (folder.startsWith(CHECKOUT + "/gone")) throw new Error("ENOENT");
+      return { directory: folder, entries: [], parent: null };
+    });
+    const bb = {
+      sdk: {
+        environments: { get: vi.fn(async () => ({ path: CHECKOUT, hostId: "gpu" })) },
+        hosts: {
+          list: vi.fn(async () => [
+            { id: "gpu", name: "gpu", status: "connected", lifecycle: { phase: "active" }, maxPermissionMode },
+          ]),
+          directory,
+        },
+        files: { createPreview: vi.fn() },
+      },
+    } as unknown as BbPluginApi;
+    return { bb, directory };
+  }
+  const primary = async () => "local";
+
+  it("resolves a relative path in the host's POSIX spelling, never this OS's", async () => {
+    const { bb } = remoteBb();
+    await expect(locateFile(bb, { path: "AGENTS.md", source: WORKSPACE }, primary)).resolves.toEqual({
+      dirPath: CHECKOUT,
+      absolutePath: `${CHECKOUT}/AGENTS.md`,
+      name: "AGENTS.md",
+      exists: true,
+      isDirectory: false,
+      matchHint: null,
+      hostId: "gpu",
+    });
+  });
+
+  it("opens a folder link as that folder and walks up from a missing one", async () => {
+    const { bb } = remoteBb();
+    await expect(locateFile(bb, { path: "Source", source: WORKSPACE }, primary)).resolves.toMatchObject({
+      dirPath: `${CHECKOUT}/Source`, exists: true, isDirectory: true, name: "", hostId: "gpu",
+    });
+    await expect(locateFile(bb, { path: "gone/deeper/*-x.md", source: WORKSPACE }, primary)).resolves.toMatchObject({
+      dirPath: CHECKOUT,
+      absolutePath: `${CHECKOUT}/gone/deeper/*-x.md`,
+      exists: false,
+      matchHint: "-x.md",
+    });
+  });
+
+  it("rejects a ../ escape out of the host's browsing root before listing it", async () => {
+    const { bb, directory } = remoteBb("auto");
+    vi.mocked(bb.sdk.environments.get).mockResolvedValue({ path: "/home/dev/repo", hostId: "gpu" } as never);
+    await expect(locateFile(bb, { path: "../../../etc/passwd", source: WORKSPACE }, primary))
+      .rejects.toMatchObject({ code: "path_escape" });
+    expect(directory.mock.calls.every(([args]) => args.path === undefined)).toBe(true);
+  });
+
+  it("keeps resolving locally when the environment is on this machine", async () => {
+    const checkout = path.join(root, "worktree");
+    await mkdir(checkout, { recursive: true });
+    await writeFile(path.join(checkout, "AGENTS.md"), "# agents\n");
+    const located = await locateFile(
+      fakeBb({ environmentPath: checkout }),
+      { path: "AGENTS.md", source: WORKSPACE },
+      async () => "host_1",
+    );
+    expect(located).toEqual({
+      dirPath: checkout,
+      absolutePath: path.join(checkout, "AGENTS.md"),
+      name: "AGENTS.md",
+      exists: true,
+      isDirectory: false,
+      matchHint: null,
+    });
+  });
+
+  it("reports a remote thread checkout as outside the root without touching this disk", async () => {
+    const { bb } = remoteBb();
+    (bb.sdk as unknown as { threads: unknown }).threads = { get: vi.fn(async () => ({ environmentId: "env_1" })) };
+    await expect(resolveThreadWorkspace(bb, { threadId: "thr_1" }, primary)).resolves.toEqual({
+      path: CHECKOUT, insideRoot: false, reason: "outside_root",
+    });
   });
 });

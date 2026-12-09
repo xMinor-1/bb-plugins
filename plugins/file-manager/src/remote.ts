@@ -7,7 +7,7 @@ import {
   type FileManagerContract,
 } from "../contract";
 import { previewUrl } from "../lib/preview";
-import { fmError } from "./errors";
+import { fmError, isFileManagerError } from "./errors";
 
 type RemoteHandlers = Pick<
   PluginRpcHandlers<FileManagerContract>,
@@ -38,10 +38,8 @@ function isCanonicalInside(root: string, candidate: string): boolean {
   return canonicalPath === canonicalRoot || canonicalPath.startsWith(prefix);
 }
 
-export function createRemoteHandlers(
-  bb: BbPluginApi,
-  primaryHostId: () => Promise<string | null>,
-): RemoteHandlers {
+/** Connected-host listing and the browsing-root clamp, shared by every remote read. */
+function remoteAccess(bb: BbPluginApi, primaryHostId: () => Promise<string | null>) {
   async function listHosts() {
     const hosts = bb.sdk.hosts;
     if (
@@ -87,6 +85,69 @@ export function createRemoteHandlers(
 
     return { directory, homePath, rootPath, flavor };
   }
+
+  return { listHosts, resolveDirectory };
+}
+
+export interface RemoteLocation {
+  dirPath: string;
+  absolutePath: string;
+  name: string;
+  exists: boolean;
+  isDirectory: boolean;
+}
+
+/**
+ * A file link on a connected host: `input` resolved against `base` in the host's own
+ * path spelling, then clamped to the host's browsing root like any remote listing.
+ */
+export async function locateRemoteFile(
+  bb: BbPluginApi,
+  primaryHostId: () => Promise<string | null>,
+  hostId: string,
+  base: string,
+  input: string,
+): Promise<RemoteLocation> {
+  const flavor = pathFlavor(base);
+  if (!flavor.isAbsolute(base) || base.includes("\0")) {
+    throw fmError("invalid_path", "The host did not return an absolute folder");
+  }
+  const absolutePath = flavor.resolve(base, input);
+  const name = flavor.basename(absolutePath);
+  const { resolveDirectory } = remoteAccess(bb, primaryHostId);
+  let dir = flavor.dirname(absolutePath);
+  for (;;) {
+    let listed;
+    try {
+      ({ directory: listed } = await resolveDirectory(hostId, dir));
+    } catch (error) {
+      // Escapes and unavailable hosts are refusals; anything else is a missing folder to walk up from.
+      if (isFileManagerError(error)) throw error;
+      const parent = flavor.dirname(dir);
+      if (parent === dir) throw error;
+      dir = parent;
+      continue;
+    }
+    const entry = dir === flavor.dirname(absolutePath) && name !== ""
+      ? listed.entries.find((candidate) => candidate.name === name)
+      : undefined;
+    if (entry?.kind === "directory") {
+      const folder = flavor.join(listed.directory, name);
+      return { dirPath: folder, absolutePath: folder, name: "", exists: true, isDirectory: true };
+    }
+    if (entry !== undefined) {
+      const file = flavor.join(listed.directory, name);
+      return { dirPath: listed.directory, absolutePath: file, name, exists: true, isDirectory: false };
+    }
+    return { dirPath: listed.directory, absolutePath, name, exists: false, isDirectory: false };
+  }
+}
+
+export function createRemoteHandlers(
+  bb: BbPluginApi,
+  primaryHostId: () => Promise<string | null>,
+): RemoteHandlers {
+  const { listHosts, resolveDirectory } = remoteAccess(bb, primaryHostId);
 
   return {
     async remoteMachines() {

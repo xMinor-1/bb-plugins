@@ -101,8 +101,8 @@ export function createCoreHandlers(
     statPath: (input) => statPath(input),
     createPreviewUrl: (input) => createPreviewUrl(bb, input),
     readTextFile: (input) => readTextFile(input),
-    resolveFileLocation: (input) => locateFile(bb, input),
-    threadWorkspace: (input) => resolveThreadWorkspace(bb, input),
+    resolveFileLocation: (input) => locateFile(bb, input, () => resolvePrimaryHostId(bb)),
+    threadWorkspace: (input) => resolveThreadWorkspace(bb, input, () => resolvePrimaryHostId(bb)),
     searchDir: (input) => searchDir(input),
 
     createFolder: (input) => createFolder(bb, input),
