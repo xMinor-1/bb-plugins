@@ -32,6 +32,7 @@ import { basename } from "../lib/fm-paths";
 import { useFmRpc, type RpcOutput } from "../lib/fm-rpc";
 import { ArchiveContents } from "./ArchiveContents";
 import { FileManagerSurface } from "./FileManagerPanel";
+import { RemoteFiles } from "./RemoteFiles";
 import { Button } from "./ui/button";
 import { Icon } from "./ui/icon";
 import { defineMessages, messagesNow, useMessages } from "../lib/i18n";
@@ -44,6 +45,7 @@ const messages = defineMessages(
     findingArchive: "Finding this archive…",
     archiveFailed: "Could not open this archive",
     namesFolder: "This link names a folder",
+    remoteArchive: "This archive is on another machine",
     missing: (name: string) => `${name} is not there`,
     openLocationHint: "Open location shows the folder it points into.",
     openLocation: "Open location",
@@ -56,6 +58,7 @@ const messages = defineMessages(
     findingArchive: "Ищу архив…",
     archiveFailed: "Не удалось открыть архив",
     namesFolder: "Эта ссылка ведёт на папку",
+    remoteArchive: "Этот архив на другой машине",
     missing: (name) => `${name} здесь нет`,
     openLocationHint: "«Открыть расположение» покажет папку, на которую она указывает.",
     openLocation: "Открыть расположение",
@@ -64,6 +67,9 @@ const messages = defineMessages(
 );
 
 type Located = RpcOutput<"resolveFileLocation">;
+
+/** An opener tab is one-off: it has no remembered remote folder to update. */
+function ignoreVisit(): void {}
 
 type LocateState =
   | { status: "loading" }
@@ -172,6 +178,9 @@ function LocationView({
   }
 
   const { located } = state;
+  if (located.hostId !== undefined) {
+    return <RemoteFiles hostId={located.hostId} initialPath={located.dirPath} onVisit={ignoreVisit} />;
+  }
   return (
     <FileManagerSurface
       location={location}
@@ -210,11 +219,14 @@ function ArchiveLinkView({
     );
   }
   const { located } = state;
-  if (!located.exists || located.isDirectory) {
+  // ArchiveContents reads this machine's disk only.
+  if (!located.exists || located.isDirectory || located.hostId !== undefined) {
     return (
       <Centered>
         <p className="font-medium text-foreground">
-          {located.isDirectory ? t.namesFolder : t.missing(basename(path))}
+          {located.hostId !== undefined
+            ? t.remoteArchive
+            : located.isDirectory ? t.namesFolder : t.missing(basename(path))}
         </p>
         <p>{t.openLocationHint}</p>
       </Centered>

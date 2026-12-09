@@ -16,6 +16,7 @@ import {
 } from "./mutations";
 import { createPreviewUrl, readTextFile } from "./preview";
 import { directorySize, pathProperties } from "./properties";
+import { createRemoteHandlers } from "./remote";
 import { getRoot } from "./root";
 import type { SettingsModule } from "./settings";
 
@@ -79,6 +80,8 @@ export function createCoreHandlers(
   deps: Omit<RpcDeps, "transfer">,
 ): Omit<FileManagerHandlers, keyof TransferHandlers> {
   return {
+    ...createRemoteHandlers(bb, () => resolvePrimaryHostId(bb)),
+
     async getState() {
       return {
         root: getRoot(),
@@ -98,8 +101,8 @@ export function createCoreHandlers(
     statPath: (input) => statPath(input),
     createPreviewUrl: (input) => createPreviewUrl(bb, input),
     readTextFile: (input) => readTextFile(input),
-    resolveFileLocation: (input) => locateFile(bb, input),
-    threadWorkspace: (input) => resolveThreadWorkspace(bb, input),
+    resolveFileLocation: (input) => locateFile(bb, input, () => resolvePrimaryHostId(bb)),
+    threadWorkspace: (input) => resolveThreadWorkspace(bb, input, () => resolvePrimaryHostId(bb)),
     searchDir: (input) => searchDir(input),
 
     createFolder: (input) => createFolder(bb, input),
