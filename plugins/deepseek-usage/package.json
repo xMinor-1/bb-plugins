@@ -1,0 +1,33 @@
+{
+  "name": "bb-plugin-deepseek-usage",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "DeepSeek Usage",
+    "description": "Show live DeepSeek balance and OpenCode tokens in BB's Provider usage widget.",
+    "branding": {
+      "icon": "Bot"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts"
+  },
+  "bbMarketplace": {},
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0"
+  }
+}

@@ -20,6 +20,10 @@
       "source": "./plugins/context-compact"
     },
     {
+      "name": "deepseek-usage",
+      "source": "./plugins/deepseek-usage"
+    },
+    {
       "name": "doc-review",
       "source": "./plugins/doc-review"
     },
