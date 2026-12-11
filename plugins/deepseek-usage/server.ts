@@ -4,6 +4,7 @@ import { hostContract, usageContract } from "./contract";
 
 const providerId = "DeepSeek";
 const localProviderId = "deepseek-personal";
+const localModelIds = new Set(["deepseek-flash", "deepseek-v4-pro"]);
 const window = "24h";
 const cacheMs = 60_000;
 const account = { plan: null, accountEmail: null, planLabel: null };
@@ -42,7 +43,8 @@ export default function deepseekUsagePlugin(bb: BbPluginApi): void {
     }).catch(() => null);
     const group = snapshot?.groups.find((item) => item.source === "opencode" &&
       item.hostId === hostId && item.providerId === localProviderId && item.online !== false && !item.problem);
-    return group?.models.find((model) => model.id === "deepseek-flash")?.windows[window].total ?? null;
+    const models = group?.models.filter((model) => localModelIds.has(model.id));
+    return models?.length ? models.reduce((total, model) => total + model.windows[window].total, 0) : null;
   }
 
   bb.rpc.register(usageContract, {
