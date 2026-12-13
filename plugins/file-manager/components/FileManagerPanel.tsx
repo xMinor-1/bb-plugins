@@ -2460,6 +2460,7 @@ export function FileManagerSurface({
     onToggleBookmark: (entry) => toggleBookmark(entry.path),
   });
   const selectedActionProps = actionPropsFor(selectedEntries, selectedActionBookmarked);
+  const showSelectionBar = selectionBarEnabled && selectedEntries.length > 0;
   const rowMenuActionProps = actionPropsFor(menuEntries, rowMenuBookmarked);
   const bookmarkItems = {
     bookmarks: bookmarks.bookmarks,
@@ -2570,13 +2571,6 @@ export function FileManagerSurface({
         pathFocusTick={pathFocusTick}
       />
 
-      {selectionBarEnabled && selectedEntries.length > 0 ? (
-        <SelectionActionBar
-          {...selectedActionProps}
-          onClear={selection.clear}
-        />
-      ) : null}
-
       {stateError === null ? null : (
         <ErrorBanner
           error={stateError}
@@ -2624,7 +2618,11 @@ export function FileManagerSurface({
           <div
             ref={scrollRef}
             data-testid="fm-scroll"
-            className="min-h-0 flex-1 overflow-auto"
+            className={
+              showSelectionBar
+                ? "min-h-0 flex-1 overflow-auto pb-16"
+                : "min-h-0 flex-1 overflow-auto"
+            }
             onClick={handleBackgroundClick}
             onContextMenu={handleContainerContextMenu}
           >
@@ -2724,6 +2722,7 @@ export function FileManagerSurface({
       </ContextMenu>
 
       <ActivityTray
+        className={showSelectionBar ? "bottom-16" : undefined}
         uploads={uploads.uploads}
         jobs={jobs.jobs}
         onCancelUpload={uploads.cancel}
@@ -2740,6 +2739,13 @@ export function FileManagerSurface({
         }}
         onDismissJob={jobs.dismiss}
       />
+
+      {showSelectionBar ? (
+        <SelectionActionBar
+          {...selectedActionProps}
+          onClear={selection.clear}
+        />
+      ) : null}
 
       {externalDrag ? (
         <div
