@@ -1,0 +1,48 @@
+{
+  "name": "bb-plugin-usage-limit-retry",
+  "version": "0.2.0",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xMinor-1/bb-plugins.git",
+    "directory": "plugins/usage-limit-retry"
+  },
+  "keywords": [
+    "bb-plugin",
+    "retry",
+    "rate-limit",
+    "usage-limit"
+  ],
+  "engines": {
+    "bb": ">=0.48",
+    "bbPluginSdk": ">=0.6.104"
+  },
+  "bb": {
+    "name": "Usage Limit Retry",
+    "description": "Restarts a thread that stopped on a usage limit, on any provider and model. Where the built-in Provider retry sees no structured rate limit, this plugin reads the reset time from the provider's error text and queues the retry for that moment.",
+    "branding": {
+      "icon": "Clock"
+    },
+    "server": "./server.ts"
+  },
+  "scripts": {
+    "build": "env -u BB_CLI bb plugin build .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.104",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "better-sqlite3": "^12.0.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.12"
+  }
+}

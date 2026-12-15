@@ -48,6 +48,10 @@
       "source": "./plugins/theme-toggle"
     },
     {
+      "name": "usage-limit-retry",
+      "source": "./plugins/usage-limit-retry"
+    },
+    {
       "name": "usage-meter",
       "source": "./plugins/usage-meter"
     },
