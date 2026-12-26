@@ -28,6 +28,7 @@ import { cn } from "@/lib/utils";
 import { messages, type Messages } from "./src/messages";
 import { RUN_LABEL, runVerdict, skipReasonText } from "./src/runs";
 import { describeCron, everyText, hoursText } from "./src/schedule";
+import { compactChips, segmentTooltip, shouldShowSegmentTitle } from "./src/summary";
 
 const PANEL_PATH = "automation-hub";
 const POLL_MS = 15_000;
@@ -306,29 +307,73 @@ function Toggle({ on, busy, onChange, label }: { on: boolean; busy: boolean; onC
 
 type ChipKey = "attention" | "running" | "active" | "watching" | "paused";
 
-function Chip({ children, tone = "neutral", k, small, onClick }: { children: ReactNode; tone?: "neutral" | "critical" | "watch"; k: ChipKey; small?: boolean; onClick?: () => void }) {
+function Chip({
+  children,
+  tone = "neutral",
+  k,
+  small,
+  title,
+  ariaLabel,
+  onClick,
+}: {
+  children: ReactNode;
+  tone?: "neutral" | "critical" | "watch" | "running";
+  k: ChipKey;
+  small?: boolean;
+  title?: string;
+  ariaLabel?: string;
+  onClick?: () => void;
+}) {
+  const toneClass =
+    tone === "critical"
+      ? "border-destructive/40 bg-destructive/10 text-destructive"
+      : tone === "running"
+        ? "border-sky-500/40 text-sky-600 dark:text-sky-400"
+        : tone === "watch"
+          ? "border-amber-500/40 text-foreground"
+          : "border-border text-muted-foreground";
   const className = cn(
     "inline-flex items-center gap-1 whitespace-nowrap rounded-full border",
-    small ? "h-5 px-1.5 text-[11px]" : "h-6 px-2 text-xs",
-    tone === "critical" ? "border-destructive/40 text-destructive" : tone === "watch" ? "border-amber-500/40 text-foreground" : "border-border text-muted-foreground",
+    small ? "h-5 shrink-0 px-1.5 text-[11px] tabular-nums" : "h-6 px-2 text-xs",
+    toneClass,
     onClick && "cursor-pointer hover:bg-state-hover",
   );
   return onClick ? (
-    <button type="button" data-k={k} className={className} onClick={onClick}>
+    <button type="button" data-k={k} className={className} title={title} aria-label={ariaLabel} onClick={onClick}>
       {children}
     </button>
   ) : (
-    <span data-k={k} className={className}>
+    <span data-k={k} className={className} title={title} aria-label={ariaLabel}>
       {children}
     </span>
   );
 }
 
-/** The counts as chips; `onChip` makes them buttons, `compact` leaves out paused. */
+/** The counts as chips; `onChip` makes them buttons, `compact` shows icon + count and leaves out paused. */
 function Counts({ items, small, compact, onChip }: { items: HubItem[]; small?: boolean; compact?: boolean; onChip?: (key: ChipKey) => void }) {
   const t = useMessages(messages);
   const c = counts(items);
   const click = (key: ChipKey) => (onChip ? () => onChip(key) : undefined);
+  if (compact) {
+    return (
+      <>
+        {compactChips(c, t).map((chip) => (
+          <Chip key={chip.key} k={chip.key} tone={chip.tone} small={small} title={chip.label} ariaLabel={chip.label} onClick={click(chip.key)}>
+            {chip.key === "attention" ? (
+              <Icon name="AlertTriangle" className="size-3 shrink-0" />
+            ) : chip.key === "running" ? (
+              <span aria-hidden className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-sky-500" />
+            ) : chip.key === "active" ? (
+              <PowerIcon className={cn("size-3 shrink-0", chip.count > 0 ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")} />
+            ) : (
+              <Icon name="Eye" className="size-3 shrink-0 text-amber-600 dark:text-amber-400" />
+            )}
+            <span className={chip.key === "active" && chip.count > 0 ? "text-foreground" : undefined}>{chip.count}</span>
+          </Chip>
+        ))}
+      </>
+    );
+  }
   return (
     <>
       {c.attention > 0 ? (
@@ -351,7 +396,7 @@ function Counts({ items, small, compact, onChip }: { items: HubItem[]; small?: b
           {t.chipsWatching(c.watching)}
         </Chip>
       ) : null}
-      {!compact && c.paused > 0 ? (
+      {c.paused > 0 ? (
         <Chip k="paused" small={small} onClick={click("paused")}>
           {t.chipsPaused(c.paused)}
         </Chip>
@@ -834,6 +879,8 @@ function SegmentSummary({ threadId, isExpanded, onToggle }: SegmentProps) {
   toggleRef.current = onToggle;
   const composersRef = useRef(composers);
   composersRef.current = composers;
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
   useEffect(() => {
     const onToggleEvent = (event: Event) => {
       if ((event as CustomEvent<string | null>).detail === threadId) toggleRef.current();
@@ -848,19 +895,34 @@ function SegmentSummary({ threadId, isExpanded, onToggle }: SegmentProps) {
       window.removeEventListener(MAKE_REGULAR, onRegular);
     };
   }, [threadId]);
+  useEffect(() => {
+    const btn = buttonRef.current;
+    if (!btn) return;
+    const host = btn.parentElement?.closest("[aria-label]") ?? btn.parentElement;
+    if (!host) return;
+    const measure = () => setContainerWidth(host.getBoundingClientRect().width);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
   const items = overview?.items ?? [];
+  const showTitle = shouldShowSegmentTitle(containerWidth, overview !== null);
+  const tip = segmentTooltip(t.menuTitle, overview ? counts(items) : null, t, shortcutLabel("menu"));
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onToggle}
       aria-expanded={isExpanded}
-      aria-label={`${t.menuTitle}: ${t.menuOpen}`}
-      title={`${t.menuTitle} (${shortcutLabel("menu")})`}
-      className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 hover:bg-state-hover"
+      aria-label={overview ? `${tip}, ${t.menuOpen}` : `${t.menuTitle}: ${t.menuOpen}`}
+      title={tip}
+      className="ml-auto flex shrink-0 items-center gap-1 rounded-md px-1 py-0.5 hover:bg-state-hover"
       data-hub-segment
     >
       <PulseIcon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="hidden text-xs text-muted-foreground md:inline">{t.menuTitle}</span>
+      {showTitle ? <span className="shrink-0 text-xs text-muted-foreground">{t.menuTitle}</span> : null}
       {overview ? <Counts items={items} small compact /> : null}
       <Icon name={isExpanded ? "ChevronUp" : "ChevronDown"} className="size-3 shrink-0 text-muted-foreground" />
     </button>
@@ -992,6 +1054,15 @@ function useHubBadge(): ExperimentalBadge | null {
   const t = useMessages(messages);
   const c = counts(overview?.items ?? []);
   return c.attention > 0 ? { count: c.attention, tone: "critical", label: t.badge(c.attention) } : null;
+}
+
+function PowerIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden>
+      <path d="M12 3v8" />
+      <path d="M6.34 6.64a8 8 0 1 0 11.32 0" />
+    </svg>
+  );
 }
 
 function PulseIcon({ className }: { className?: string }) {
