@@ -278,13 +278,13 @@ turns the whole thing off, which also stops the recordings from being written.
 | Batch size | off by default: batching hands the model VAD-split chunks whose opening words the smaller models drop |
 | Show this plugin's own microphone button | a second, streaming button in the composer next to bb's own |
 | Python interpreter | absolute path when `faster-whisper` lives in a virtualenv |
-| Unload the model after N idle minutes | `0` keeps it loaded; unloading means the next phrase pays for the load again, which bb's own button has no time for |
+| Unload the model after N idle minutes | Defaults to 5 minutes (`idleMinutes: "5"`). Set it to `0` to keep the model loaded. |
+| Preload the model on startup | Off by default (`warmOnStart: false`). The first dictation loads the model into RAM. |
 | Keep a history of dictations | records audio and transcript for the History panel; off means neither is written |
 | Keep at most N dictations | `0` lifts the cap |
 | Delete dictations older than N days | `0` keeps them for good |
 
-Changing a setting retires the resident worker; the next phrase runs on the new
-configuration.
+Changing the idle timeout takes effect immediately, even while the model is loaded.
 
 ## Sharing the machine
 
@@ -436,9 +436,9 @@ python/worker.py resident faster-whisper process, model kept in memory
 python/tts_server.py  text-to-speech service for spoken replies (see above)
 ```
 
-Loading a model costs seconds and recognizing a phrase costs less than that, so
-the Python process stays alive between phrases and, by default, is never
-retired for being idle — only a settings change restarts it.
+Both engines keep the model in memory between phrases and unload it after five
+idle minutes by default. The next dictation takes a few extra seconds to load
+the model. With whisper.cpp, missing files download in the background at startup.
 
 The daemon may still stop the host worker (and with it the model) on its own.
 The configuration is therefore mirrored to `<host data dir>/config.json`: a

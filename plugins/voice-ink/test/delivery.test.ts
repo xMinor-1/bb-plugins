@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin from "../server";
-import { rpcContract, type PendingDictation } from "../contract";
+import { engineConfigSchema, rpcContract, type PendingDictation } from "../contract";
 
 const running: PendingDictation = {
   id: "recording", status: "running", createdAt: 123, durationSec: null,
@@ -11,12 +11,15 @@ const done = { ...running, status: "done" as const, text: "all the words" };
 const client = { experimental_caller: { kind: "client" } };
 const registration = { clientId: "tab", composerKey: "chat" };
 
-async function setup() {
+async function setup(overrides: Record<string, unknown> = {}) {
   vi.useFakeTimers();
   const publish = vi.fn();
   const call = vi.fn().mockResolvedValue({ items: [] });
   const register = vi.fn();
   const service = vi.fn();
+  const background = vi.fn();
+  const onChange = vi.fn();
+  const readSettings = vi.fn();
   const cli = vi.fn();
   const dispose = vi.fn();
   await plugin({
@@ -24,21 +27,117 @@ async function setup() {
     hosts: { experimental_client: () => ({ call }) },
     experimental_aiServices: { register: service },
     settings: { define: (schema: Record<string, { default: unknown }>) => ({
-      onChange: vi.fn(),
-      get: async () => ({
+      onChange,
+      get: readSettings.mockImplementation(async () => ({
         ...Object.fromEntries(Object.entries(schema).map(([key, spec]) => [key, spec.default])),
         cpuCores: " AUTO ",
-      }),
+        ...overrides,
+      })),
     }) },
-    http: { route: vi.fn() }, background: { service: vi.fn() }, cli: { register: cli },
+    http: { route: vi.fn() }, background: { service: background }, cli: { register: cli },
+    log: { info: vi.fn(), warn: vi.fn() },
     rpc: { register }, realtime: { publish }, onDispose: dispose,
   } as unknown as BbPluginApi);
   const rpc = register.mock.calls.find(([contract]) => contract === rpcContract)![1];
   const transcribe = () => service.mock.calls[0][0].transcribe(new Blob(["audio"]), { hint: null });
-  return { call, publish, rpc, transcribe, cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0] };
+  const configure = background.mock.calls.find(([name]) => name === "configure")![1];
+  return {
+    call, publish, rpc, transcribe, cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0],
+    start: () => configure.start(new AbortController().signal), change: onChange.mock.calls[0][0], readSettings,
+  };
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+it("configures recognition on demand by default and preloads only when enabled", async () => {
+  const settings = { warmOnStart: false, idleMinutes: "invalid" };
+  const { call, start, change, readSettings } = await setup(settings);
+  await start();
+  expect(readSettings).toHaveBeenCalledOnce();
+  expect(call).toHaveBeenCalledExactlyOnceWith("voice.configure", {
+    config: expect.objectContaining({ warmOnStart: false, idleUnloadMs: 300_000 }),
+  }, { hostId: "host" });
+  const legacy = { ...call.mock.calls[0][1].config, idleUnloadMs: 0 };
+  delete legacy.warmOnStart;
+  expect(engineConfigSchema.parse(legacy)).toEqual({ ...legacy, warmOnStart: false });
+  settings.warmOnStart = true;
+  settings.idleMinutes = "0";
+  change();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(readSettings).toHaveBeenCalledTimes(2);
+  expect(call.mock.calls[1][1].config).toMatchObject({ warmOnStart: true, idleUnloadMs: 0 });
+  expect(call).toHaveBeenLastCalledWith("voice.status", { warmUp: true }, { hostId: "host", timeoutMs: 180_000 });
+});
+
+it("requests missing whisper.cpp files at startup without starting recognition", async () => {
+  const { call, start } = await setup({ engine: "whisper.cpp" });
+  call.mockResolvedValueOnce({ assetsReady: false });
+  await start();
+  expect(call.mock.calls[0][1].config).toMatchObject({ warmOnStart: false, idleUnloadMs: 300_000 });
+  expect(call).toHaveBeenLastCalledWith("voice.status", { warmUp: false, ensureFiles: true },
+    { hostId: "host", timeoutMs: 5_000 });
+  call.mockClear().mockResolvedValueOnce({ assetsReady: true });
+  await start();
+  expect(call).toHaveBeenCalledOnce();
+});
+
+it("retries a failed registration poll, skips an empty queue and polls again after a retry", async () => {
+  const { call, rpc } = await setup();
+  const register = (clientId: string) => rpc.dictation_register({ ...registration, clientId }, client);
+  const polls = () => call.mock.calls.filter(([method]) => method === "voice.pending").length;
+  call.mockRejectedValueOnce(new Error("host offline"));
+  await register("first");
+  expect(polls()).toBe(1);
+  expect(await register("second")).toEqual({ items: [] });
+  expect(polls()).toBe(2);
+  expect(await register("third")).toEqual({ items: [] });
+  expect(polls()).toBe(2);
+
+  call.mockResolvedValueOnce({ ok: true, entryId: running.id });
+  await rpc.history_retry({ id: running.id }, client);
+  call.mockResolvedValueOnce({ items: [done] });
+  expect(await register("fourth")).toEqual({ items: [done] });
+  expect(polls()).toBe(3);
+
+  // A later poll can still see an already claimed item on the host.
+  await rpc.dictation_claim({ entryId: done.id, action: "insert" }, client);
+  const next = { ...done, id: "next" };
+  call.mockResolvedValueOnce({ ok: true, entryId: next.id });
+  await rpc.history_retry({ id: next.id }, client);
+  call.mockResolvedValueOnce({ items: [done, next] });
+  expect(await register("fifth")).toEqual({ items: [next] });
+});
+
+it("repeats the first pending check when a history change invalidates its response", async () => {
+  const { call, rpc } = await setup();
+  let finish!: (value: unknown) => void;
+  call.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const first = rpc.dictation_register(registration, client);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(call.mock.calls[0][0]).toBe("voice.pending");
+  call.mockResolvedValueOnce({ removed: true });
+  await rpc.history_delete({ id: running.id }, client);
+  finish({ items: [running] });
+  expect(await first).toEqual({ items: [] });
+
+  const other = { ...done, id: "other" };
+  call.mockResolvedValueOnce({ items: [other] });
+  expect(await rpc.dictation_register(registration, client)).toEqual({ items: [other] });
+  expect(call.mock.calls.map(([method]) => method)).toEqual(["voice.pending", "voice.history.delete", "voice.pending"]);
+});
+
+it.each([true, false])("rechecks after a lost transcription reply only if handoff was allowed (%s)", async (allowHandoff) => {
+  const { call, rpc, transcribe } = await setup();
+  await rpc.dictation_register(registration, client);
+  if (!allowHandoff) await rpc.dictation_unregister({ clientId: registration.clientId }, client);
+  const failure = new Error("host disconnected");
+  call.mockRejectedValueOnce(failure);
+  await expect(transcribe()).rejects.toBe(failure);
+  expect(call.mock.calls.at(-1)![1].allowHandoff).toBe(allowHandoff);
+  call.mockClear().mockResolvedValueOnce({ items: [done] });
+  expect(await rpc.dictation_register(registration, client)).toEqual({ items: allowHandoff ? [done] : [] });
+  expect(call).toHaveBeenCalledTimes(allowHandoff ? 1 : 0);
+});
 
 it("expires stale tabs and keeps live tabs eligible without polling or publishing heartbeats", async () => {
   const { call, publish, rpc, transcribe } = await setup();

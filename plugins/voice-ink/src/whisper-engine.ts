@@ -127,6 +127,8 @@ export class WhisperEngine {
         previous.offline !== config.offline);
     if (restartNeeded) {
       await this.stop("configuration changed");
+    } else if (this.child !== null) {
+      this.scheduleIdleUnload();
     }
     return this.status();
   }
@@ -485,7 +487,7 @@ export class WhisperEngine {
 
   private scheduleIdleUnload(): void {
     this.clearIdleUnload();
-    if (this.idleUnloadMs <= 0 || this.pending.size > 0) return;
+    if (this.idleUnloadMs <= 0 || this.pending.size > 0 || this.child === null || this.state !== "ready") return;
     this.idleTimer = setTimeout(() => {
       this.options.log("unloading idle recognition worker");
       void this.stop("idle");

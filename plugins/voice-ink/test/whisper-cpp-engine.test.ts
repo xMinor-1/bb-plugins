@@ -91,6 +91,7 @@ const config = (whisperCpp: EngineConfig["whisperCpp"]): EngineConfig => ({
   vocabulary: "Kubernetes",
   pythonPath: null,
   idleUnloadMs: 0,
+  warmOnStart: false,
   history: { enabled: false, maxEntries: 0, maxAgeDays: 0 },
   punctuate: true,
   paragraphPauseSec: 1.2,
@@ -128,7 +129,7 @@ async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> 
 }
 
 describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
-  it("downloads its files, starts the server and turns a long dictation into paragraphs", async () => {
+  async function setupServer() {
     const launcher = `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/fake-server.mjs" "$@"\n`;
     const archive = Buffer.from(
       zipSync({
@@ -140,14 +141,19 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     server = await startDownloadServer({ "engine.zip": archive, "ggml-test.bin": model });
     const dataDir = mkdtempSync(join(tmpdir(), "voice-ink-engine-"));
     dirs.push(dataDir);
-    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
-    await engine.configure(
-      { ...config({
-        model: { url: `${server.registry}ggml-test.bin`, sha256: sha(model), parts: [] },
-        runtimes: { [platformKey()]: { url: `${server.registry}engine.zip`, sha256: sha(archive) } },
-        authHeader: `${TOKEN_HEADER}: ${TOKEN}`,
-      }), threads: 0 },
-    );
+    const dispose = vi.fn(async () => {});
+    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose }) });
+    const settings = config({
+      model: { url: `${server.registry}ggml-test.bin`, sha256: sha(model), parts: [] },
+      runtimes: { [platformKey()]: { url: `${server.registry}engine.zip`, sha256: sha(archive) } },
+      authHeader: `${TOKEN_HEADER}: ${TOKEN}`,
+    });
+    return { engine, settings, dispose };
+  }
+
+  it("downloads its files, starts on demand and turns a long dictation into paragraphs", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure({ ...settings, threads: 0 });
     expect(engine.status().assetsReady).toBe(false);
 
     // Nobody waits minutes for a download inside a dictation: it starts, and the caller hears why.
@@ -159,12 +165,9 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
       timeoutMs: 5_000,
     });
     expect(early.ok).toBe(false);
-    await waitFor(() => engine?.status().assetsReady === true);
-
-    await waitFor(() => engine?.status().state === "ready");
-    const warm = await engine.warmUp();
-    expect(warm.state).toBe("ready");
-    expect(warm.runtimePath?.endsWith("whisper-server")).toBe(true);
+    await waitFor(() => engine.status().assetsReady);
+    expect(engine.status()).toMatchObject({ state: "idle", runtimePath: null, download: null });
+    expect(dispose).toHaveBeenCalledOnce();
 
     const short = await engine.transcribe({
       audioBase64: readFileSync(join(__dirname, "fixtures", "tone.webm")).toString("base64"),
@@ -174,6 +177,9 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
       timeoutMs: 10_000,
     });
     expect(short).toMatchObject({ ok: true, text: "piece 1.5s lang=ru prompt=yes model=ggml-test.bin" });
+    const warm = engine.status();
+    expect(warm.state).toBe("ready");
+    expect(warm.runtimePath?.endsWith("whisper-server")).toBe(true);
 
     const runtime = dirname(warm.runtimePath!);
     const threads = Number(readFileSync(join(runtime, "threads"), "utf8"));
@@ -206,7 +212,7 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     await waitFor(() => partials.includes("settled"));
 
     // Stopping does not wait on a server that ignores SIGTERM.
-    const pid = Number(readFileSync(join(dirname(warm.runtimePath as string), "server.pid"), "utf8"));
+    const pid = Number(readFileSync(join(runtime, "server.pid"), "utf8"));
     expect(alive(pid)).toBe(true);
     const request = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"));
     const timedOut = await engine.transcribe({
@@ -216,8 +222,59 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     expect(timedOut).toMatchObject({ ok: false, message: expect.stringContaining("on one piece") });
     expect(request).toHaveBeenCalledOnce();
     await engine.dispose();
-    engine = null;
     expect(alive(pid)).toBe(false);
+  }, 20_000);
+
+  it("honors explicit warm-up after download and starts the idle timer only once ready", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure(settings);
+    const fetch = globalThis.fetch;
+    let checkingHealth = false;
+    let loading = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      if (loading && String(input).endsWith("/health")) {
+        checkingHealth = true;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetch(input, init);
+    });
+    expect((await engine.warmUp()).assetsReady).toBe(false);
+    await waitFor(() => checkingHealth);
+    expect((await engine.configure({ ...settings, idleUnloadMs: 100 })).state).toBe("loading");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(engine.status().state).toBe("loading");
+    expect(dispose).not.toHaveBeenCalled();
+
+    loading = false;
+    await waitFor(() => engine.status().state === "ready");
+    const pid = Number(readFileSync(join(dirname(engine.status().runtimePath!), "server.pid"), "utf8"));
+    await waitFor(() => engine.status().state === "idle");
+    expect(dispose).toHaveBeenCalledOnce();
+    await waitFor(() => !alive(pid));
+  }, 20_000);
+
+  it("uses the latest preload setting after download and updates the idle timer on a live server", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure(settings);
+    expect(engine.ensureFiles().assetsReady).toBe(false);
+    const preload = { ...settings, warmOnStart: true };
+    await engine.configure(preload);
+    await waitFor(() => engine.status().state === "ready");
+    const pid = Number(readFileSync(join(dirname(engine.status().runtimePath!), "server.pid"), "utf8"));
+    expect(dispose).not.toHaveBeenCalled();
+
+    const timed = { ...preload, idleUnloadMs: 50 };
+    await engine.configure(timed);
+    await engine.configure(preload);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(engine.status().state).toBe("ready");
+    expect(alive(pid)).toBe(true);
+    expect(dispose).not.toHaveBeenCalled();
+
+    expect((await engine.configure(timed)).state).toBe("ready");
+    await waitFor(() => engine.status().state === "idle");
+    expect(dispose).toHaveBeenCalledOnce();
+    await waitFor(() => !alive(pid));
   }, 20_000);
 
   it("fetches its files on bb's readiness poll, without a dictation or a warm-up", async () => {
@@ -226,7 +283,8 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     server = await startDownloadServer({ "engine.zip": archive, "m.bin": model });
     const dataDir = mkdtempSync(join(tmpdir(), "voice-ink-engine-"));
     dirs.push(dataDir);
-    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
+    const dispose = vi.fn(async () => {});
+    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose }) });
     await engine.configure(
       config({
         model: { url: `${server.registry}m.bin`, sha256: sha(model), parts: [] },
@@ -236,21 +294,23 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     );
     expect(engine.ensureFiles().assetsReady).toBe(false);
     await waitFor(() => engine?.status().assetsReady === true);
-    await waitFor(() => engine?.status().state === "idle" && engine.status().runtimePath !== null);
-    expect(engine.ensureFiles().state).toBe("idle");
+    expect(engine.ensureFiles()).toMatchObject({ state: "idle", runtimePath: null });
+    expect(dispose).toHaveBeenCalledOnce();
     expect(server.storageLog.length).toBe(2);
   });
 
-  it("reports a machine it has no program for instead of downloading", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "voice-ink-engine-"));
-    dirs.push(dataDir);
-    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
-    await engine.configure(
-      config({ model: { url: "https://example.invalid/m.bin", sha256: "a".repeat(64), parts: [] }, runtimes: {}, authHeader: null }),
-    );
+  it("reports a missing program and clears the warm-up request before a later background download", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure({ ...settings, whisperCpp: { ...settings.whisperCpp!, runtimes: {} } });
     await engine.warmUp();
-    await waitFor(() => engine?.status().state === "failed");
+    await waitFor(() => engine.status().state === "failed");
     expect(engine.status().message).toMatch(/no whisper\.cpp program is configured for this machine/);
+    expect(server?.storageLog).toHaveLength(0);
+    await engine.configure(settings);
+    engine.ensureFiles();
+    await waitFor(() => engine.status().assetsReady);
+    expect(engine.status()).toMatchObject({ state: "idle", runtimePath: null });
+    expect(dispose).toHaveBeenCalledTimes(2);
   });
 
   it("primes the model in the spoken language, as VoiceInk does", () => {
