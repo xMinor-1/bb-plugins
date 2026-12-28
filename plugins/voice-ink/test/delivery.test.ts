@@ -19,6 +19,7 @@ async function setup(overrides: Record<string, unknown> = {}) {
   const service = vi.fn();
   const background = vi.fn();
   const onChange = vi.fn();
+  const readSettings = vi.fn();
   const cli = vi.fn();
   const dispose = vi.fn();
   await plugin({
@@ -27,11 +28,11 @@ async function setup(overrides: Record<string, unknown> = {}) {
     experimental_aiServices: { register: service },
     settings: { define: (schema: Record<string, { default: unknown }>) => ({
       onChange,
-      get: async () => ({
+      get: readSettings.mockImplementation(async () => ({
         ...Object.fromEntries(Object.entries(schema).map(([key, spec]) => [key, spec.default])),
         cpuCores: " AUTO ",
         ...overrides,
-      }),
+      })),
     }) },
     http: { route: vi.fn() }, background: { service: background }, cli: { register: cli },
     log: { info: vi.fn(), warn: vi.fn() },
@@ -42,7 +43,7 @@ async function setup(overrides: Record<string, unknown> = {}) {
   const configure = background.mock.calls.find(([name]) => name === "configure")![1];
   return {
     call, publish, rpc, transcribe, cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0],
-    start: () => configure.start(new AbortController().signal), change: onChange.mock.calls[0][0],
+    start: () => configure.start(new AbortController().signal), change: onChange.mock.calls[0][0], readSettings,
   };
 }
 
@@ -50,8 +51,9 @@ afterEach(() => { vi.useRealTimers(); });
 
 it("configures recognition on demand by default and preloads only when enabled", async () => {
   const settings = { warmOnStart: false, idleMinutes: "invalid" };
-  const { call, start, change } = await setup(settings);
+  const { call, start, change, readSettings } = await setup(settings);
   await start();
+  expect(readSettings).toHaveBeenCalledOnce();
   expect(call).toHaveBeenCalledExactlyOnceWith("voice.configure", {
     config: expect.objectContaining({ warmOnStart: false, idleUnloadMs: 300_000 }),
   }, { hostId: "host" });
@@ -62,6 +64,7 @@ it("configures recognition on demand by default and preloads only when enabled",
   settings.idleMinutes = "0";
   change();
   await vi.advanceTimersByTimeAsync(0);
+  expect(readSettings).toHaveBeenCalledTimes(2);
   expect(call.mock.calls[1][1].config).toMatchObject({ warmOnStart: true, idleUnloadMs: 0 });
   expect(call).toHaveBeenLastCalledWith("voice.status", { warmUp: true }, { hostId: "host", timeoutMs: 180_000 });
 });
@@ -103,6 +106,37 @@ it("retries a failed registration poll, skips an empty queue and polls again aft
   await rpc.history_retry({ id: next.id }, client);
   call.mockResolvedValueOnce({ items: [done, next] });
   expect(await register("fifth")).toEqual({ items: [next] });
+});
+
+it("repeats the first pending check when a history change invalidates its response", async () => {
+  const { call, rpc } = await setup();
+  let finish!: (value: unknown) => void;
+  call.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const first = rpc.dictation_register(registration, client);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(call.mock.calls[0][0]).toBe("voice.pending");
+  call.mockResolvedValueOnce({ removed: true });
+  await rpc.history_delete({ id: running.id }, client);
+  finish({ items: [running] });
+  expect(await first).toEqual({ items: [] });
+
+  const other = { ...done, id: "other" };
+  call.mockResolvedValueOnce({ items: [other] });
+  expect(await rpc.dictation_register(registration, client)).toEqual({ items: [other] });
+  expect(call.mock.calls.map(([method]) => method)).toEqual(["voice.pending", "voice.history.delete", "voice.pending"]);
+});
+
+it.each([true, false])("rechecks after a lost transcription reply only if handoff was allowed (%s)", async (allowHandoff) => {
+  const { call, rpc, transcribe } = await setup();
+  await rpc.dictation_register(registration, client);
+  if (!allowHandoff) await rpc.dictation_unregister({ clientId: registration.clientId }, client);
+  const failure = new Error("host disconnected");
+  call.mockRejectedValueOnce(failure);
+  await expect(transcribe()).rejects.toBe(failure);
+  expect(call.mock.calls.at(-1)![1].allowHandoff).toBe(allowHandoff);
+  call.mockClear().mockResolvedValueOnce({ items: [done] });
+  expect(await rpc.dictation_register(registration, client)).toEqual({ items: allowHandoff ? [done] : [] });
+  expect(call).toHaveBeenCalledTimes(allowHandoff ? 1 : 0);
 });
 
 it("expires stale tabs and keeps live tabs eligible without polling or publishing heartbeats", async () => {

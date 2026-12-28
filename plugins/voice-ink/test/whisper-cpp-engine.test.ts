@@ -225,6 +225,34 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     expect(alive(pid)).toBe(false);
   }, 20_000);
 
+  it("honors explicit warm-up after download and starts the idle timer only once ready", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure(settings);
+    const fetch = globalThis.fetch;
+    let checkingHealth = false;
+    let loading = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      if (loading && String(input).endsWith("/health")) {
+        checkingHealth = true;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return fetch(input, init);
+    });
+    expect((await engine.warmUp()).assetsReady).toBe(false);
+    await waitFor(() => checkingHealth);
+    expect((await engine.configure({ ...settings, idleUnloadMs: 100 })).state).toBe("loading");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(engine.status().state).toBe("loading");
+    expect(dispose).not.toHaveBeenCalled();
+
+    loading = false;
+    await waitFor(() => engine.status().state === "ready");
+    const pid = Number(readFileSync(join(dirname(engine.status().runtimePath!), "server.pid"), "utf8"));
+    await waitFor(() => engine.status().state === "idle");
+    expect(dispose).toHaveBeenCalledOnce();
+    await waitFor(() => !alive(pid));
+  }, 20_000);
+
   it("uses the latest preload setting after download and updates the idle timer on a live server", async () => {
     const { engine, settings, dispose } = await setupServer();
     await engine.configure(settings);
@@ -255,7 +283,8 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     server = await startDownloadServer({ "engine.zip": archive, "m.bin": model });
     const dataDir = mkdtempSync(join(tmpdir(), "voice-ink-engine-"));
     dirs.push(dataDir);
-    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
+    const dispose = vi.fn(async () => {});
+    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose }) });
     await engine.configure(
       config({
         model: { url: `${server.registry}m.bin`, sha256: sha(model), parts: [] },
@@ -266,19 +295,22 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     expect(engine.ensureFiles().assetsReady).toBe(false);
     await waitFor(() => engine?.status().assetsReady === true);
     expect(engine.ensureFiles()).toMatchObject({ state: "idle", runtimePath: null });
+    expect(dispose).toHaveBeenCalledOnce();
     expect(server.storageLog.length).toBe(2);
   });
 
-  it("reports a machine it has no program for instead of downloading", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "voice-ink-engine-"));
-    dirs.push(dataDir);
-    engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
-    await engine.configure(
-      config({ model: { url: "https://example.invalid/m.bin", sha256: "a".repeat(64), parts: [] }, runtimes: {}, authHeader: null }),
-    );
+  it("reports a missing program and clears the warm-up request before a later background download", async () => {
+    const { engine, settings, dispose } = await setupServer();
+    await engine.configure({ ...settings, whisperCpp: { ...settings.whisperCpp!, runtimes: {} } });
     await engine.warmUp();
-    await waitFor(() => engine?.status().state === "failed");
+    await waitFor(() => engine.status().state === "failed");
     expect(engine.status().message).toMatch(/no whisper\.cpp program is configured for this machine/);
+    expect(server?.storageLog).toHaveLength(0);
+    await engine.configure(settings);
+    engine.ensureFiles();
+    await waitFor(() => engine.status().assetsReady);
+    expect(engine.status()).toMatchObject({ state: "idle", runtimePath: null });
+    expect(dispose).toHaveBeenCalledTimes(2);
   });
 
   it("primes the model in the spoken language, as VoiceInk does", () => {

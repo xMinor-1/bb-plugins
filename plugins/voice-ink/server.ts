@@ -462,11 +462,12 @@ export default async function plugin(bb: BbPluginApi) {
     return connected.id;
   }
 
-  async function applyConfig(warmUp: boolean, ensureFiles = false): Promise<EngineStatus> {
+  async function applyConfig(warmUp: boolean | "auto", ensureFiles = false): Promise<EngineStatus> {
     const id = await hostId();
     const config = await currentConfig();
+    const shouldWarm = warmUp === "auto" ? config.warmOnStart : warmUp;
     const status = await host.call("voice.configure", { config }, { hostId: id });
-    if (warmUp) {
+    if (shouldWarm) {
       // Loading a large model on a slow CPU, or Metal compiling its kernels on
       // the first start, outlasts the 30 seconds a host call gets by default.
       return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
@@ -553,9 +554,9 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const id = await hostId();
         const { items } = await host.call("voice.pending", {}, { hostId: id, timeoutMs: 5_000 });
-        pendingCheckedOnce = true;
         // Do not let a read started before a handoff or retry erase the new job.
         if (disposed || before !== revision) return;
+        pendingCheckedOnce = true;
         pendingDeliveries.clear();
         for (const item of items) {
           if (!claimedIds.has(item.id)) pendingDeliveries.set(item.id, item);
@@ -595,19 +596,27 @@ export default async function plugin(bb: BbPluginApi) {
       const id = await hostId();
       const audioBase64 = Buffer.from(await audio.arrayBuffer()).toString("base64");
       const budget = Math.max(1_000, VOICE_WAIT_MS - 2_500 - (Date.now() - started));
-      const result = await host.call(
-        "voice.transcribeRecording",
-        {
-          audioBase64,
-          mimeType: audio.type === "" ? "application/octet-stream" : audio.type,
-          prompt: hint,
-          timeoutMs: budget,
-          allowHandoff: hasActiveComposer(),
-        },
-        // A host call fails after 30 seconds unless told otherwise, which a long
-        // dictation outlasts; the host itself answers within `budget`.
-        { hostId: id, signal, timeoutMs: budget + 5_000 },
-      );
+      const allowHandoff = hasActiveComposer();
+      let result;
+      try {
+        result = await host.call(
+          "voice.transcribeRecording",
+          {
+            audioBase64,
+            mimeType: audio.type === "" ? "application/octet-stream" : audio.type,
+            prompt: hint,
+            timeoutMs: budget,
+            allowHandoff,
+          },
+          // A host call fails after 30 seconds unless told otherwise, which a long
+          // dictation outlasts; the host itself answers within `budget`.
+          { hostId: id, signal, timeoutMs: budget + 5_000 },
+        );
+      } catch (error) {
+        // The host may have accepted the handoff before the reply was lost.
+        if (allowHandoff) pendingCheckedOnce = false;
+        throw error;
+      }
       if (!result.ok) throw new Error(result.message);
       if (result.handedOff) {
         trackRunning(result.entryId, result.piecesDone, result.piecesTotal);
@@ -928,10 +937,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Settings are applied to the host, not read there: a model change retires the
   // resident worker so the next phrase runs on what the user just chose.
   settings.onChange(() => {
-    void (async () => {
-      const values = await settings.get();
-      await applyConfig(values.warmOnStart, true);
-    })().catch((error: unknown) => {
+    void applyConfig("auto", true).catch((error: unknown) => {
       bb.log.warn(`could not apply settings to the recognition host: ${String(error)}`);
     });
   });
@@ -940,8 +946,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.service("configure", {
     async start(signal) {
       try {
-        const values = await settings.get();
-        const status = await applyConfig(values.warmOnStart, true);
+        const status = await applyConfig("auto", true);
         bb.log.info(`recognition configured: ${status.state}, model ${status.model ?? "-"}`);
       } catch (error) {
         if (!signal.aborted) {

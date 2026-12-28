@@ -7,6 +7,7 @@ import { WhisperEngine } from "../src/whisper-engine";
 
 const config = { model: "test", threads: 2, parallel: 1, idleUnloadMs: 0, warmOnStart: false } as EngineConfig;
 const kill = vi.hoisted(() => vi.fn());
+const signalReady = vi.hoisted(() => vi.fn((notify: () => void) => queueMicrotask(notify)));
 
 vi.mock("node:fs/promises", () => ({ mkdir: async () => {} }));
 vi.mock("node:child_process", () => ({
@@ -19,7 +20,7 @@ vi.mock("node:child_process", () => ({
       stderr: new PassThrough(),
       kill,
     });
-    queueMicrotask(() => child.stdout.write(JSON.stringify({ event: "ready" }) + "\n"));
+    signalReady(() => child.stdout.write(JSON.stringify({ event: "ready" }) + "\n"));
     return child;
   },
 }));
@@ -27,6 +28,7 @@ vi.mock("node:child_process", () => ({
 afterEach(() => {
   vi.useRealTimers();
   kill.mockClear();
+  signalReady.mockReset();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -48,7 +50,7 @@ it.each(["win32", "linux"])("applies the Python worker priority policy on %s", a
   }
 });
 
-it.each(["configure", "warmUp"])("unloads the idle Python worker after %s without a transcription", async (source) => {
+it.each(["configure", "warmUp", "configure while loading"])("unloads the idle Python worker after %s without a transcription", async (source) => {
   vi.useFakeTimers();
   vi.spyOn(os, "setPriority").mockImplementation(() => {});
   const lease = { dispose: vi.fn(async () => {}) };
@@ -59,7 +61,22 @@ it.each(["configure", "warmUp"])("unloads the idle Python worker after %s withou
   const timed = { ...config, idleUnloadMs: 50 };
   try {
     await engine.configure(source === "warmUp" ? timed : config);
-    expect((await engine.warmUp()).state).toBe("ready");
+    if (source === "configure while loading") {
+      let ready!: () => void;
+      signalReady.mockImplementationOnce((notify) => { ready = notify; });
+      const startup = engine.warmUp();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signalReady).toHaveBeenCalledOnce();
+      expect((await engine.configure(timed)).state).toBe("loading");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(engine.status().state).toBe("loading");
+      expect(kill).not.toHaveBeenCalled();
+      expect(lease.dispose).not.toHaveBeenCalled();
+      ready();
+      expect((await startup).state).toBe("ready");
+    } else {
+      expect((await engine.warmUp()).state).toBe("ready");
+    }
     if (source === "configure") {
       await engine.configure(timed);
       await engine.configure(config);

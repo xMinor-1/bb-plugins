@@ -99,6 +99,7 @@ export class WhisperCppEngine {
   private readonly models: AssetStore;
   private readonly runtimes: AssetStore;
   private assetsTask: Promise<Assets> | null = null;
+  private warmAfterDownload = false;
   private progress: AssetProgress | null = null;
   private assetError: { message: string; at: number; permanent: boolean } | null = null;
   /** Pieces go to the server one at a time, in order. */
@@ -188,6 +189,7 @@ export class WhisperCppEngine {
     if (config === null) return this.status();
     if (this.presentAssets() === null) {
       this.assetError = null;
+      this.warmAfterDownload = true;
       this.startDownload(config, true);
       return this.status();
     }
@@ -228,6 +230,7 @@ export class WhisperCppEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.warmAfterDownload = false;
     this.clearRetry();
     await this.stop("host worker shutting down");
     this.releaseIfIdle();
@@ -316,9 +319,12 @@ export class WhisperCppEngine {
         this.assetError = null;
         this.clearRetry();
         const latest = this.config ?? config;
-        if (latest.warmOnStart) void this.warmUpInBackground(latest);
+        const shouldWarm = this.warmAfterDownload || latest.warmOnStart;
+        this.warmAfterDownload = false;
+        if (shouldWarm) void this.warmUpInBackground(latest);
       },
       (error: unknown) => {
+        this.warmAfterDownload = false;
         const message = error instanceof Error ? error.message : String(error);
         const permanent = Boolean((error as { permanent?: boolean } | null)?.permanent);
         this.assetError = { message, at: Date.now(), permanent };
@@ -637,7 +643,7 @@ export class WhisperCppEngine {
   private scheduleIdleUnload(): void {
     this.clearIdleUnload();
     const idleMs = this.config?.idleUnloadMs ?? 0;
-    if (idleMs <= 0 || this.active > 0 || this.child === null) return;
+    if (idleMs <= 0 || this.active > 0 || this.child === null || this.state !== "ready") return;
     this.idleTimer = setTimeout(() => {
       this.options.log("unloading the idle speech engine");
       void this.stop("idle");
