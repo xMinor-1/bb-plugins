@@ -303,7 +303,8 @@ async function pending(archive: TranscriptHistory): Promise<PendingDictation[]> 
     const createdAt = retriedAt.get(id) ?? entry.createdAt;
     if (!progress && createdAt < cutoff) continue;
     recent.add(id);
-    if (dismissedIds.has(id) || (entry.source !== "voice" && !handedOffIds.has(id))) continue;
+    if (!handedOffIds.has(id) || dismissedIds.has(id)) continue;
+    if (status === "running" && !progress) continue;
     if (status === "done" && (!text.trim() || (deliveredChars !== null && deliveredChars >= text.length))) continue;
     if (status === "failed" && deliveredChars !== null) continue;
     items.push({

@@ -44,6 +44,8 @@ const SERVICE_ID = "voice-ink";
  * with what it has just before that, so the composer never gets nothing.
  */
 const VOICE_WAIT_MS = 70_000;
+const COMPOSER_TTL_MS = 150_000;
+const MAX_ACTIVE_COMPOSERS = 64;
 
 /** How long warming up may take: loading the model, not downloading it (that runs in the background). */
 const WARMUP_WAIT_MS = 180_000;
@@ -465,7 +467,30 @@ export default async function plugin(bb: BbPluginApi) {
     return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
   }
 
-  const activeComposers = new Map<string, string>();
+  const activeComposers = new Map<string, number>();
+
+  function pruneActiveComposers() {
+    const cutoff = Date.now() - COMPOSER_TTL_MS;
+    for (const [clientId, lastSeen] of activeComposers) {
+      if (lastSeen <= cutoff) activeComposers.delete(clientId);
+    }
+    const overflow = activeComposers.size - MAX_ACTIVE_COMPOSERS;
+    if (overflow > 0) {
+      const oldest = [...activeComposers].sort((a, b) => a[1] - b[1]).slice(0, overflow);
+      for (const [clientId] of oldest) activeComposers.delete(clientId);
+    }
+  }
+
+  function touchComposer(clientId: string) {
+    activeComposers.set(clientId, Date.now());
+    pruneActiveComposers();
+  }
+
+  function hasActiveComposer() {
+    pruneActiveComposers();
+    return activeComposers.size > 0;
+  }
+
   const pendingDeliveries = new Map<string, PendingDictation>();
   const claimedIds = new Set<string>();
   let lastSnapshot = "";
@@ -491,6 +516,23 @@ export default async function plugin(bb: BbPluginApi) {
       lastSnapshot = snapshot;
       bb.realtime.publish("dictation-state", { items });
     }
+  }
+
+  // Invalidate any poll started before a deletion, even if its item has
+  // not reached the banner yet. The CLI and the panel share this path.
+  async function deleteHistory(machine: string, id: string) {
+    const result = await host.call("voice.history.delete", { id }, { hostId: machine });
+    revision++;
+    if (pendingDeliveries.delete(id)) syncWatcher();
+    return result;
+  }
+
+  async function clearHistory(machine: string) {
+    const result = await host.call("voice.history.clear", {}, { hostId: machine });
+    revision++;
+    pendingDeliveries.clear();
+    syncWatcher();
+    return result;
   }
 
   function pollPending(): Promise<void> {
@@ -548,7 +590,7 @@ export default async function plugin(bb: BbPluginApi) {
           mimeType: audio.type === "" ? "application/octet-stream" : audio.type,
           prompt: hint,
           timeoutMs: budget,
-          allowHandoff: activeComposers.size > 0,
+          allowHandoff: hasActiveComposer(),
         },
         // A host call fails after 30 seconds unless told otherwise, which a long
         // dictation outlasts; the host itself answers within `budget`.
@@ -611,13 +653,18 @@ export default async function plugin(bb: BbPluginApi) {
       const id = await hostId();
       return host.call("voice.transcribeSegment", input, { hostId: id, timeoutMs: TRANSCRIBE_FILE_WAIT_MS });
     },
-    dictation_register: async ({ clientId, composerKey }) => {
-      activeComposers.set(clientId, composerKey);
+    dictation_register: async ({ clientId }) => {
+      touchComposer(clientId);
       await pollPending();
       return { items: currentItems() };
     },
+    dictation_heartbeat: async ({ clientId }) => {
+      touchComposer(clientId);
+      return { ok: true as const };
+    },
     dictation_unregister: async ({ clientId }) => {
       activeComposers.delete(clientId);
+      pruneActiveComposers();
       return { ok: true as const };
     },
     dictation_claim: async ({ entryId, action }) => {
@@ -646,23 +693,8 @@ export default async function plugin(bb: BbPluginApi) {
       const id = await hostId();
       return host.call("voice.history.list", input, { hostId: id });
     },
-    history_delete: async (input) => {
-      const id = await hostId();
-      const result = await host.call("voice.history.delete", input, { hostId: id });
-      if (pendingDeliveries.delete(input.id)) {
-        revision++;
-        syncWatcher();
-      }
-      return result;
-    },
-    history_clear: async () => {
-      const id = await hostId();
-      const result = await host.call("voice.history.clear", {}, { hostId: id });
-      revision++;
-      pendingDeliveries.clear();
-      syncWatcher();
-      return result;
-    },
+    history_delete: async ({ id }) => deleteHistory(await hostId(), id),
+    history_clear: async () => clearHistory(await hostId()),
     speak: async ({ text }) => speak(text),
     conversation_config: async () => {
       const values = await settings.get();
@@ -1077,7 +1109,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "forget": {
           const id = await hostId();
           if (args.includes("--all")) {
-            const { removed } = await host.call("voice.history.clear", {}, { hostId: id });
+            const { removed } = await clearHistory(id);
             return reply({ removed }, `Deleted ${removed} dictation(s).`);
           }
           const wanted = args[0];
@@ -1091,11 +1123,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (entry === undefined) {
             return { exitCode: 1, stderr: `No dictation starts with "${wanted}".` };
           }
-          const { removed } = await host.call(
-            "voice.history.delete",
-            { id: entry.id },
-            { hostId: id },
-          );
+          const { removed } = await deleteHistory(id, entry.id);
           return reply({ removed }, removed ? "Deleted." : "Nothing to delete.");
         }
 

@@ -38,10 +38,17 @@ it("falls back to a direct write and removes scratch after six retries", async (
   await expect(readFile(scratch)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("does not bypass unrelated rename errors", async () => {
-  const move = vi.fn().mockRejectedValue(locked("ENOSPC"));
-  await expect(renameWithRetry("scratch", join(dir, "index"), "fallback", move)).rejects.toMatchObject({ code: "ENOSPC" });
-  expect(move).toHaveBeenCalledTimes(1);
+it.each(["ENOSPC", "EXDEV", "EISDIR"])("cleans up scratch and rethrows %s without replacing the index", async (code) => {
+  const scratch = join(dir, "scratch");
+  const target = join(dir, "index");
+  await writeFile(scratch, "new");
+  await writeFile(target, "previous");
+  const error = locked(code);
+  const move = vi.fn().mockRejectedValue(error);
+  await expect(renameWithRetry(scratch, target, "fallback", move)).rejects.toBe(error);
+  expect(move).toHaveBeenCalledOnce();
+  await expect(readFile(scratch)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(target, "utf8")).toBe("previous");
 });
 
 it("files concurrent submissions of the same recording once", async () => {

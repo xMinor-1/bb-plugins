@@ -66,8 +66,34 @@ it.each(["", "whole"])("keeps the existing timeout or partial response without a
   expect(result).toMatchObject(prefix
     ? { ok: true, text: expect.stringContaining("whole\n\n[Voice Ink:") }
     : { ok: false, code: "timeout" });
+  expect(await entries()).toMatchObject([{ status: "running" }]);
+  expect(await pending()).toEqual([]);
   finish();
   await vi.waitFor(async () => expect(await entries()).toMatchObject([{ status: "done", text: done.text }]));
+  expect(await pending()).toEqual([]);
+});
+
+it("keeps a recording out of the banner while still within the synchronous wait", async () => {
+  let finish!: (value: TranscriptionResult) => void;
+  const run = vi.spyOn(WhisperEngine.prototype, "transcribe").mockImplementation(() =>
+    new Promise((resolve) => { finish = resolve; }),
+  );
+  const work = handlers["voice.transcribeRecording"](recording, context);
+  await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+  expect(await entries()).toMatchObject([{ status: "running" }]);
+  expect(await pending()).toEqual([]);
+  finish(done);
+  expect(await work).toEqual({ ok: true, text: done.text });
+  expect(await pending()).toEqual([]);
+});
+
+it("leaves interrupted recordings in history without reactivating them after restart", async () => {
+  const archive = new TranscriptHistory(dir);
+  const id = await archive.begin({
+    audio: Buffer.from("interrupted"), mimeType: "audio/wav", source: "voice", model: "test",
+  });
+  expect(await entries()).toMatchObject([{ id, status: "running" }]);
+  expect(await pending()).toEqual([]);
 });
 
 it("never offers a synchronous result twice", async () => {
@@ -83,18 +109,28 @@ it("never offers a synchronous result twice", async () => {
 it("dismisses a failure, then retries the same saved audio even after 30 minutes", async () => {
   const run = vi.spyOn(WhisperEngine.prototype, "transcribe").mockResolvedValueOnce(failure("request_failed", "failed"));
   await handlers["voice.transcribeRecording"](recording, context);
-  const [{ id, createdAt }] = await pending();
+  const [{ id, createdAt }] = await entries();
+  expect(await pending()).toEqual([]);
+  run.mockResolvedValueOnce(failure("request_failed", "retry failed"));
+  expect(await handlers["voice.history.retry"]({ id }, context)).toEqual({ ok: true, entryId: id });
+  await vi.waitFor(async () => expect(await pending()).toMatchObject([{ id, status: "failed" }]));
   await handlers["voice.history.markDelivered"]({ id, chars: 0, dismiss: true }, context);
   expect(await pending()).toEqual([]);
   vi.spyOn(Date, "now").mockReturnValue(createdAt + 31 * 60_000);
   let finish!: (value: TranscriptionResult) => void;
   run.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   expect(await handlers["voice.history.retry"]({ id }, context)).toEqual({ ok: true, entryId: id });
-  expect(run.mock.calls[1][0].audioBase64).toBe(recording.audioBase64);
+  expect(run.mock.calls[2][0].audioBase64).toBe(recording.audioBase64);
   expect(await pending()).toMatchObject([{ id, status: "running", text: "", error: null }]);
   finish(done);
   await vi.waitFor(async () => expect(await pending()).toMatchObject([{ id, status: "done", text: done.text }]));
-  expect(await entries()).toHaveLength(1);
+  const list = await entries();
+  expect(list).toHaveLength(1);
+  // A stale running snapshot for a settled retry has no live progress.
+  vi.spyOn(TranscriptHistory.prototype, "list").mockResolvedValue({
+    entries: [{ ...list[0], status: "running" }], total: 1,
+  });
+  await vi.waitFor(async () => expect(await pending()).toEqual([]));
 });
 
 it("archives both successful and failed streaming segments without adding them to the composer queue", async () => {

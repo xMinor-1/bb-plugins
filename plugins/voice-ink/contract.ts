@@ -435,6 +435,10 @@ export const rpcContract = defineRpcContract({
     input: z.object({ clientId, composerKey: z.string().min(1).max(400) }).strict(),
     output: pendingOutput,
   },
+  dictation_heartbeat: {
+    input: z.object({ clientId }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   dictation_unregister: {
     input: z.object({ clientId }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),

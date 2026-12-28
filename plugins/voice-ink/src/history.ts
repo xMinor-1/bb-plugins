@@ -69,7 +69,10 @@ export async function renameWithRetry(
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw error;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+        await rm(scratch, { force: true }).catch(() => {});
+        throw error;
+      }
       if (attempt === 6) break;
       await sleep(30 * 2 ** attempt);
     }

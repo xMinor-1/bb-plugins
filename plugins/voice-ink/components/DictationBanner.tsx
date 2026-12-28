@@ -50,6 +50,69 @@ const messages = defineMessages(
   },
 );
 
+const CLIENT_ID_KEY = "voice-ink.dictation.clientId";
+const HEARTBEAT_MS = 30_000;
+
+function tabClientId(): string {
+  const generate = () => crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+  try {
+    const saved = sessionStorage.getItem(CLIENT_ID_KEY);
+    if (saved && saved.length <= 200) return saved;
+    const id = generate();
+    sessionStorage.setItem(CLIENT_ID_KEY, id);
+    return id;
+  } catch {
+    return generate();
+  }
+}
+
+// Several composers can coexist in one tab. Keep one heartbeat until the
+// last banner unmounts so closing one editor does not unregister the rest.
+let presence: { count: number; stop: () => void } | null = null;
+const clientId = tabClientId();
+
+function watchPresence(rpc: ReturnType<typeof useRpc<typeof rpcContract>>) {
+  if (!presence) {
+    let pageHidden = false;
+    const heartbeat = () => {
+      if (!pageHidden) void rpc.call("dictation_heartbeat", { clientId }).catch(() => {});
+    };
+    const unregister = () => {
+      if (!pageHidden) void rpc.call("dictation_unregister", { clientId }).catch(() => {});
+      pageHidden = true;
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      pageHidden = false;
+      heartbeat();
+    };
+    const onPageShow = () => {
+      if (pageHidden) onVisible();
+    };
+    const timer = window.setInterval(heartbeat, HEARTBEAT_MS);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("pagehide", unregister);
+    window.addEventListener("pageshow", onPageShow);
+    presence = {
+      count: 0,
+      stop() {
+        window.clearInterval(timer);
+        document.removeEventListener("visibilitychange", onVisible);
+        window.removeEventListener("pagehide", unregister);
+        window.removeEventListener("pageshow", onPageShow);
+        unregister();
+      },
+    };
+  }
+  presence.count++;
+  return () => {
+    if (presence && --presence.count === 0) {
+      presence.stop();
+      presence = null;
+    }
+  };
+}
+
 // Draft keys survive navigation within this tab. A finished recording first
 // seen after a reload needs an explicit destination.
 const targetByEntry = new Map<string, string>();
@@ -72,9 +135,6 @@ export function DictationBanner() {
   const connection = useRealtimeConnectionState();
   const navigate = useBbNavigate();
   const t = messages[useLang()];
-  const client = useRef<string | null>(null);
-  if (client.current === null) client.current = crypto.getRandomValues(new Uint32Array(4)).join("-");
-  const clientId = client.current;
   const [items, setItems] = useState<PendingDictation[]>([]);
   const attempts = useRef(new Set<string>());
   const retrying = useRef(new Set<string>());
@@ -105,11 +165,9 @@ export function DictationBanner() {
       if (live && before === sequence.current) update(result.items);
     }).catch(() => {});
     return () => { live = false; };
-  }, [clientId, composer.key, connection, rpc, update]);
+  }, [composer.key, connection, rpc, update]);
 
-  useEffect(() => () => {
-    void rpc.call("dictation_unregister", { clientId }).catch(() => {});
-  }, [clientId, rpc]);
+  useEffect(() => watchPresence(rpc), [rpc]);
 
   const claim = useCallback(async (entryId: string, action: "insert" | "dismiss") => {
     if (attempts.current.has(entryId)) return;

@@ -17,6 +17,7 @@ async function setup() {
   const call = vi.fn().mockResolvedValue({ items: [] });
   const register = vi.fn();
   const service = vi.fn();
+  const cli = vi.fn();
   const dispose = vi.fn();
   await plugin({
     sdk: { hosts: { list: async () => [{ id: "host", status: "connected" }] } },
@@ -29,15 +30,80 @@ async function setup() {
         cpuCores: " AUTO ",
       }),
     }) },
-    http: { route: vi.fn() }, background: { service: vi.fn() }, cli: { register: vi.fn() },
+    http: { route: vi.fn() }, background: { service: vi.fn() }, cli: { register: cli },
     rpc: { register }, realtime: { publish }, onDispose: dispose,
   } as unknown as BbPluginApi);
   const rpc = register.mock.calls.find(([contract]) => contract === rpcContract)![1];
   const transcribe = () => service.mock.calls[0][0].transcribe(new Blob(["audio"]), { hint: null });
-  return { call, publish, rpc, transcribe, dispose: dispose.mock.calls[0][0] };
+  return { call, publish, rpc, transcribe, cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0] };
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+it("expires stale tabs and keeps live tabs eligible without polling or publishing heartbeats", async () => {
+  const { call, publish, rpc, transcribe } = await setup();
+  const allowed = async () => {
+    call.mockResolvedValueOnce({ ok: true, text: "fast" });
+    await transcribe();
+    return call.mock.calls.at(-1)![1].allowHandoff;
+  };
+  await rpc.dictation_register(registration, client);
+  call.mockClear();
+  publish.mockClear();
+  for (let beat = 0; beat < 6; beat++) {
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await rpc.dictation_heartbeat({ clientId: registration.clientId }, client)).toEqual({ ok: true });
+  }
+  expect(call).not.toHaveBeenCalled();
+  expect(publish).not.toHaveBeenCalled();
+  expect(await allowed()).toBe(true);
+  await vi.advanceTimersByTimeAsync(149_999);
+  expect(await allowed()).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await allowed()).toBe(false);
+  await rpc.dictation_heartbeat({ clientId: registration.clientId }, client);
+  expect(await allowed()).toBe(true);
+});
+
+it("keeps the 64 most recently seen composers, including a refreshed older tab", async () => {
+  const { call, rpc, transcribe } = await setup();
+  const tab = (index: number) => ({ clientId: String(index) });
+  for (let index = 0; index < 64; index++) {
+    await rpc.dictation_heartbeat(tab(index), client);
+    vi.advanceTimersByTime(1);
+  }
+  await rpc.dictation_heartbeat(tab(0), client);
+  await rpc.dictation_register({ ...tab(64), composerKey: "chat" }, client);
+  for (let index = 3; index <= 64; index++) await rpc.dictation_unregister(tab(index), client);
+  await rpc.dictation_unregister(tab(0), client);
+  call.mockResolvedValue({ ok: true, text: "fast" });
+  await transcribe();
+  expect(call.mock.calls.at(-1)![1].allowHandoff).toBe(true);
+  await rpc.dictation_unregister(tab(2), client);
+  await transcribe();
+  expect(call.mock.calls.at(-1)![1].allowHandoff).toBe(false);
+});
+
+it("CLI forget removes one item by prefix, then clears the banner and stops polling", async () => {
+  const { call, publish, rpc, cli } = await setup();
+  const ready = { ...done, id: "another" };
+  call.mockResolvedValueOnce({ items: [ready, running] });
+  await rpc.dictation_register(registration, client);
+  call.mockResolvedValueOnce({ entries: [ready, running] }).mockResolvedValueOnce({ removed: true });
+  expect(await cli(["forget", "ano"])).toMatchObject({ exitCode: 0 });
+  expect(call).toHaveBeenLastCalledWith("voice.history.delete", { id: ready.id }, { hostId: "host" });
+  expect(publish).toHaveBeenLastCalledWith("dictation-state", { items: [running] });
+  expect(vi.getTimerCount()).toBe(1);
+  let finish!: (value: unknown) => void;
+  call.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  await vi.advanceTimersByTimeAsync(1_500);
+  call.mockResolvedValueOnce({ removed: 1 });
+  expect(await cli(["forget", "--all"])).toMatchObject({ exitCode: 0 });
+  finish({ items: [running] });
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(publish).toHaveBeenLastCalledWith("dictation-state", { items: [] });
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it("registers composers, hands off quietly, only publishes changes and allows a single insert", async () => {
   const { call, publish, rpc, transcribe } = await setup();
