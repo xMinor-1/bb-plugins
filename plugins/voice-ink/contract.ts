@@ -54,6 +54,8 @@ export const engineConfigSchema = z
     pythonPath: z.string().nullable(),
     /** Retire the model after this long without a request; 0 keeps it loaded. */
     idleUnloadMs: z.number().int().nonnegative(),
+    /** Preload the speech model on startup instead of loading on first dictation. */
+    warmOnStart: z.boolean().default(false),
     /** How many pieces of a long recording are recognized side by side. */
     parallel: z.number().int().positive().max(8),
     /** Restore punctuation, sentence boundaries and capitalization locally. */

@@ -127,6 +127,8 @@ export class WhisperEngine {
         previous.offline !== config.offline);
     if (restartNeeded) {
       await this.stop("configuration changed");
+    } else if (this.child !== null) {
+      this.scheduleIdleUnload();
     }
     return this.status();
   }

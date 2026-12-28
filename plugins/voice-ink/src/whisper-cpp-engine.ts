@@ -164,6 +164,7 @@ export class WhisperCppEngine {
       this.clearRetry();
     }
     if (changed) await this.stop("configuration changed");
+    else if (this.child !== null) this.scheduleIdleUnload();
     return this.status();
   }
 
@@ -314,7 +315,8 @@ export class WhisperCppEngine {
       () => {
         this.assetError = null;
         this.clearRetry();
-        void this.warmUpInBackground(config);
+        const latest = this.config ?? config;
+        if (latest.warmOnStart) void this.warmUpInBackground(latest);
       },
       (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);

@@ -277,7 +277,12 @@ export default async function plugin(bb: BbPluginApi) {
     idleMinutes: {
       type: "string",
       label: "Unload the model after N idle minutes (0 = keep it loaded)",
-      default: "0",
+      default: "5",
+    },
+    warmOnStart: {
+      type: "boolean",
+      label: "Preload the model on startup (uses more RAM while idle)",
+      default: false,
     },
     punctuation: {
       type: "boolean",
@@ -423,10 +428,10 @@ export default async function plugin(bb: BbPluginApi) {
       language: values.language === "auto" ? null : values.language,
       vocabulary: values.vocabulary.trim() === "" ? null : values.vocabulary.trim(),
       pythonPath: values.pythonPath.trim() === "" ? null : values.pythonPath.trim(),
-      // Loading a model takes longer than bb's ten-second budget for one
-      // transcription attempt, so by default it is never unloaded: the first
-      // phrase after a quiet hour must not be the one that fails.
-      idleUnloadMs: parseNonNegativeInt(values.idleMinutes, 0) * 60_000,
+      // By default the model loads on demand and unloads after five idle
+      // minutes. Setting idleMinutes to "0" keeps it loaded.
+      idleUnloadMs: parseNonNegativeInt(values.idleMinutes, 5) * 60_000,
+      warmOnStart: values.warmOnStart,
       history: {
         enabled: values.history,
         maxEntries: parseNonNegativeInt(values.historyLimit, 200),
@@ -457,14 +462,19 @@ export default async function plugin(bb: BbPluginApi) {
     return connected.id;
   }
 
-  async function applyConfig(warmUp: boolean): Promise<EngineStatus> {
+  async function applyConfig(warmUp: boolean, ensureFiles = false): Promise<EngineStatus> {
     const id = await hostId();
     const config = await currentConfig();
     const status = await host.call("voice.configure", { config }, { hostId: id });
-    if (!warmUp) return status;
-    // Loading a large model on a slow CPU, or Metal compiling its kernels on
-    // the first start, outlasts the 30 seconds a host call gets by default.
-    return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
+    if (warmUp) {
+      // Loading a large model on a slow CPU, or Metal compiling its kernels on
+      // the first start, outlasts the 30 seconds a host call gets by default.
+      return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
+    }
+    if (ensureFiles && config.engine === "whisper.cpp" && !status.assetsReady) {
+      return host.call("voice.status", { warmUp: false, ensureFiles: true }, { hostId: id, timeoutMs: 5_000 });
+    }
+    return status;
   }
 
   const activeComposers = new Map<string, number>();
@@ -492,6 +502,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const pendingDeliveries = new Map<string, PendingDictation>();
+  let pendingCheckedOnce = false;
   const claimedIds = new Set<string>();
   let lastSnapshot = "";
   let watcherTimer: ReturnType<typeof setInterval> | null = null;
@@ -542,6 +553,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const id = await hostId();
         const { items } = await host.call("voice.pending", {}, { hostId: id, timeoutMs: 5_000 });
+        pendingCheckedOnce = true;
         // Do not let a read started before a handoff or retry erase the new job.
         if (disposed || before !== revision) return;
         pendingDeliveries.clear();
@@ -655,7 +667,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
     dictation_register: async ({ clientId }) => {
       touchComposer(clientId);
-      await pollPending();
+      // After recovery, only a handoff or retry needs to wake the host again.
+      if (!pendingCheckedOnce || pendingDeliveries.size > 0) await pollPending();
       return { items: currentItems() };
     },
     dictation_heartbeat: async ({ clientId }) => {
@@ -915,19 +928,20 @@ export default async function plugin(bb: BbPluginApi) {
   // Settings are applied to the host, not read there: a model change retires the
   // resident worker so the next phrase runs on what the user just chose.
   settings.onChange(() => {
-    // Warm up as well as reconfigure: a model change retires the worker, and
-    // loading the new one takes longer than bb allows for one transcription.
-    void applyConfig(true).catch((error: unknown) => {
+    void (async () => {
+      const values = await settings.get();
+      await applyConfig(values.warmOnStart, true);
+    })().catch((error: unknown) => {
       bb.log.warn(`could not apply settings to the recognition host: ${String(error)}`);
     });
   });
 
-  // The host worker starts on demand, but the first phrase should not pay for
-  // loading the model, so the configuration is pushed as soon as bb is up.
+  // Fetch missing files on startup even when the model will load on demand.
   bb.background.service("configure", {
     async start(signal) {
       try {
-        const status = await applyConfig(true);
+        const values = await settings.get();
+        const status = await applyConfig(values.warmOnStart, true);
         bb.log.info(`recognition configured: ${status.state}, model ${status.model ?? "-"}`);
       } catch (error) {
         if (!signal.aborted) {
