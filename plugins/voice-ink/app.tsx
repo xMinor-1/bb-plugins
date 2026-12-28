@@ -3,7 +3,7 @@
 // bb's built-in button records the whole phrase, then waits for recognition.
 // This one sends speech to the local model in pieces while you talk, so after
 // "stop" only the last piece is still being recognized.
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import {
   definePluginApp,
   useComposer,
@@ -12,6 +12,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { ConversationButton } from "@/components/ConversationButton";
+import { appendTranscript, DictationBanner } from "@/components/DictationBanner";
 import { HistoryDisclosure } from "@/components/HistoryDisclosure";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { Icon } from "@/components/ui/icon";
@@ -44,27 +45,10 @@ function VoiceButton() {
   const rpc = useRpc<typeof rpcContract>();
   const settings = useSettings();
 
-  // A phrase goes to the end of the draft after one space. Mentions and
-  // attachments stay: only trailing whitespace is replaced, and no pill
-  // reaches into it.
-  const appendText = useCallback(
-    (text: string) => {
-      composer.replace((current) => {
-        const head = current.text.replace(/\s+$/, "");
-        if (head === "") return { text, mentions: [] };
-        return {
-          text: `${head} ${text}`,
-          mentions: current.mentions.filter((mention) => mention.to <= head.length),
-        };
-      });
-    },
-    [composer],
-  );
-
   const { status, level, pending, start, stop, cancel } = useDictation({
     transcribe: (input) =>
       rpc.call("transcribe_segment", { ...input, language: null }),
-    onText: appendText,
+    onText: (text) => appendTranscript(composer, text),
     onError: (message) => {
       toast.error(t.dictationFailed, { description: message });
     },
@@ -107,7 +91,7 @@ function VoiceButton() {
         listening && "text-destructive hover:text-destructive",
         busy && !listening && "text-foreground",
       )}
-      disabled={composer.isSubmitting}
+      disabled={composer.isSubmitting || (!listening && busy)}
       onClick={() => {
         void (listening ? stop() : start());
       }}
@@ -123,7 +107,7 @@ function VoiceButton() {
       ) : null}
       <Icon
         aria-hidden
-        className={cn("relative size-4", busy && !listening && "animate-spin")}
+        className={cn("relative size-4", busy && !listening && "animate-spin motion-reduce:animate-none")}
         name={busy && !listening ? "Loading" : "Mic"}
       />
       {pending > 0 ? (
@@ -136,6 +120,7 @@ function VoiceButton() {
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "voice-ink",
+    banners: [{ id: "dictation-delivery", chrome: "bare", component: DictationBanner }],
     actions: [
       { id: "dictate", component: VoiceButton },
       { id: "converse", component: ConversationButton },

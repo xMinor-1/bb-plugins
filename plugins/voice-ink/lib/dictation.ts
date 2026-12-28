@@ -33,6 +33,7 @@ export interface DictationHandlers {
   /** 0..1 loudness for the button's animation. */
   onLevel(level: number): void;
   onError(message: string): void;
+  onTrackEnded?(): void;
   /**
    * Conversation mode: fired once, when the user has said something and then
    * stayed quiet for `endOfSpeechMs`. Dictation leaves both unset.
@@ -135,6 +136,7 @@ export async function startDictation(
   });
 
   const context = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+  await context.resume().catch(() => {});
   const sampleRate = context.sampleRate;
   const source = context.createMediaStreamSource(stream);
   // ScriptProcessorNode is deprecated but needs no module URL, which an
@@ -178,28 +180,30 @@ export async function startDictation(
     return merged;
   }
 
-  async function flush(): Promise<boolean> {
-    if (speechSamples === 0 || segmentSamples === 0) {
-      segment = [];
-      segmentSamples = 0;
-      speechSamples = 0;
-      silenceSamples = 0;
-      return false;
-    }
-    const merged = concat(segment, segmentSamples);
+  let flushing = Promise.resolve();
+  let cancelled = false;
+
+  function flush(): Promise<void> {
+    // Detach the frames synchronously. Resampling may still be busy with the
+    // preceding segment while the microphone fills the next one.
+    const merged = speechSamples > 0 ? concat(segment, segmentSamples) : null;
     segment = [];
     segmentSamples = 0;
     speechSamples = 0;
     silenceSamples = 0;
-    const current = index;
-    index += 1;
-    try {
-      const resampled = await resample(merged, sampleRate);
-      handlers.onSegment({ index: current, wav: encodeWav(resampled, TARGET_SAMPLE_RATE) });
-    } catch (error) {
-      handlers.onError(error instanceof Error ? error.message : String(error));
-    }
-    return true;
+    if (merged === null) return flushing;
+    flushing = flushing.then(async () => {
+      if (cancelled) return;
+      try {
+        const resampled = await resample(merged, sampleRate);
+        if (cancelled) return;
+        handlers.onSegment({ index, wav: encodeWav(resampled, TARGET_SAMPLE_RATE) });
+        index++;
+      } catch (error) {
+        handlers.onError(error instanceof Error ? error.message : String(error));
+      }
+    });
+    return flushing;
   }
 
   processor.onaudioprocess = (event: AudioProcessingEvent) => {
@@ -269,26 +273,44 @@ export async function startDictation(
   processor.connect(mute);
   mute.connect(context.destination);
 
-  async function teardown(): Promise<void> {
+  let closing: Promise<void> | null = null;
+  function close(discard: boolean): Promise<void> {
+    if (closing) return closing;
     closed = true;
+    cancelled = discard;
     processor.onaudioprocess = null;
-    source.disconnect();
-    processor.disconnect();
-    mute.disconnect();
-    for (const track of stream.getTracks()) track.stop();
-    await context.close().catch(() => {});
+    for (const track of stream.getAudioTracks()) track.removeEventListener("ended", onEnded);
+    closing = (async () => {
+      try {
+        if (!discard) await flush();
+      } finally {
+        source.disconnect();
+        processor.disconnect();
+        mute.disconnect();
+        for (const track of stream.getTracks()) track.stop();
+        await context.close().catch(() => {});
+      }
+    })();
+    return closing;
+  }
+
+  function onEnded() {
+    if (closed) return;
+    void close(false).then(() => {
+      handlers.onTrackEnded?.();
+      if (!speechEnded) handlers.onSpeechEnd?.();
+    });
+  }
+  for (const track of stream.getAudioTracks()) {
+    track.addEventListener("ended", onEnded, { once: true });
+    if (track.readyState === "ended") onEnded();
   }
 
   return {
     async stop() {
-      closed = true;
-      processor.onaudioprocess = null;
-      await flush();
-      await teardown();
+      await close(false);
       return { segments: index };
     },
-    async cancel() {
-      await teardown();
-    },
+    cancel: () => close(true),
   };
 }

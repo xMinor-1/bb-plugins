@@ -43,8 +43,8 @@ export const engineConfigSchema = z
     model: z.string().min(1),
     /** CTranslate2 quantization; int8 is the only one that keeps CPU usable. */
     computeType: z.string().min(1),
-    /** Compute threads per recognition pass. */
-    threads: z.number().int().positive().max(64),
+    /** Compute threads per recognition pass, or zero to size the pool on the host. */
+    threads: z.number().int().nonnegative().max(64),
     batchSize: z.number().int().positive().max(32),
     /** Spoken language, or null to let the model detect it. */
     language: z.string().min(2).max(8).nullable(),
@@ -164,6 +164,28 @@ export const historyPolicySchema = z
   .strict();
 export type HistoryPolicy = z.infer<typeof historyPolicySchema>;
 
+export const pendingDictationSchema = z.object({
+  id: z.string(),
+  status: z.enum(["running", "done", "failed"]),
+  createdAt: z.number(),
+  durationSec: z.number().nullable(),
+  piecesDone: z.number().int().nonnegative(),
+  piecesTotal: z.number().int().nonnegative(),
+  text: z.string(),
+  error: z.string().nullable(),
+}).strict();
+export type PendingDictation = z.infer<typeof pendingDictationSchema>;
+
+const pendingOutput = z.object({ items: z.array(pendingDictationSchema) }).strict();
+const clientId = z.string().min(1).max(200);
+const retryContract = {
+  input: z.object({ id: z.string().min(1) }).strict(),
+  output: z.union([
+    z.object({ ok: z.literal(true), entryId: z.string() }).strict(),
+    z.object({ ok: z.literal(false), message: z.string() }).strict(),
+  ]),
+};
+
 const historyListInput = z
   .object({
     query: z.string(),
@@ -201,6 +223,16 @@ export const voiceHostContract = defineRpcContract({
     input: z.object({}).strict(),
     output: z.object({ text: z.string().nullable() }).strict(),
   },
+  "voice.pending": { input: z.object({}).strict(), output: pendingOutput },
+  "voice.history.retry": retryContract,
+  "voice.history.markDelivered": {
+    input: z.object({
+      id: z.string().min(1),
+      chars: z.number().int().nonnegative(),
+      dismiss: z.boolean().optional(),
+    }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   "voice.history.list": { input: historyListInput, output: historyListOutput },
   "voice.history.get": {
     input: z.object({ id: z.string().min(1) }).strict(),
@@ -232,12 +264,20 @@ export const voiceHostContract = defineRpcContract({
         mimeType: z.string().min(1),
         /** Vocabulary bb passes along for this recording, or null. */
         prompt: z.string().nullable(),
+        allowHandoff: z.boolean().optional(),
         /** What is left of bb's wait when the host gets the recording. */
         timeoutMs: z.number().int().positive(),
       })
       .strict(),
     output: z.union([
-      z.object({ ok: z.literal(true), text: z.string() }).strict(),
+      z.object({ ok: z.literal(true), handedOff: z.literal(false).optional(), text: z.string() }).strict(),
+      z.object({
+        ok: z.literal(true),
+        handedOff: z.literal(true),
+        entryId: z.string(),
+        piecesDone: z.number().int().nonnegative(),
+        piecesTotal: z.number().int().nonnegative(),
+      }).strict(),
       z.object({ ok: z.literal(false), code: z.string(), message: z.string() }).strict(),
     ]),
   },
@@ -391,6 +431,19 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: transcriptionResultSchema,
   },
+  dictation_register: {
+    input: z.object({ clientId, composerKey: z.string().min(1).max(400) }).strict(),
+    output: pendingOutput,
+  },
+  dictation_unregister: {
+    input: z.object({ clientId }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  dictation_claim: {
+    input: z.object({ entryId: z.string().min(1), action: z.enum(["insert", "dismiss"]) }).strict(),
+    output: z.object({ claimed: z.boolean(), text: z.string().nullable() }).strict(),
+  },
+  history_retry: retryContract,
   history_list: { input: historyListInput, output: historyListOutput },
   history_delete: {
     input: z.object({ id: z.string().min(1) }).strict(),

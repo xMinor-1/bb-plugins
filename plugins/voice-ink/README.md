@@ -24,8 +24,8 @@ answers it from one of two engines running next to bb:
 - **`bb voice-ink transcribe <file>`** for anything already recorded.
 - **An optional second button in the composer** (setting: *Show this plugin's
   own microphone button*, off by default). It cuts speech at pauses and
-  recognizes it while you keep talking, and has no per-request time limit —
-  useful with a slower model on a machine that can spare the CPU. It renders
+  recognizes it while you keep talking. Each piece gets up to ten minutes
+  and one automatic retry. The button renders
   only where plugin frontends run, so not in the phone app.
 
 Interface: English and Russian — switch with **EN | RU** in the History panel header.
@@ -135,8 +135,8 @@ the tiny model and uploaded as a zip with its SHA-256.
 build runs on the GPU through Metal, elsewhere it is CPU only. Measured on a 4-core
 Xeon 6140 virtual machine with no GPU and the AVX2 build: 32 s for a
 4.5-second phrase, 65 s for 27 seconds of speech, 200 s for 55 seconds — past
-bb's 70-second wait for anything but a phrase. On such a machine use
-faster-whisper.
+bb's 70-second wait for longer recordings. The composer can receive the
+finished text in the background.
 
 Recordings are decoded in the plugin itself (WebM and Ogg with Opus, WAV; other
 formats through `ffmpeg` if it is installed), cut at pauses into pieces of at
@@ -215,21 +215,17 @@ plugin's own button has no such limit.
 
 ## Long dictations
 
-A long dictation on a slow model can take longer to recognize than bb waits, so
-three things keep it from being lost:
+With History enabled and a composer connected, a recording that outlasts
+bb's wait continues in the background. The banner shows progress and the full
+transcript is appended to the draft that first saw the job running. If you
+switch chats, use **Insert here** or **Copy** when the transcript is ready.
+Only one tab can claim a recording. Reopening the composer recovers recent
+undelivered recordings for 30 minutes.
 
-- **A long recording is split at pauses and recognized in parallel** — but only
-  when there are cores to spare (see below). One Whisper pass saturates about
-  one and a half cores, so on a bigger machine three passes cut a two-minute
-  dictation roughly in half.
-- **Work outlives the attempt that started it.** The recognition is keyed by the
-  audio, so a retry (older bb made one) joins the job already running instead
-  of starting over.
-- **A caller that runs out of time gets what has been recognized so far**,
-  marked in the composer as partial, while recognition carries on in the
-  background.
-- **The whole transcript lands in History**, along with the recording — so the
-  part bb never waited for is one panel away, not gone.
+Without a connected composer or with History off, the caller gets the
+recognized prefix with a partial notice, or a timeout if no words are ready.
+With History on, the full recording and eventual result remain available there.
+A retry shares work still in progress. A failed job can be retried immediately.
 
 Measured on this machine with bb 0.43 (four cores, no GPU, two-core ceiling,
 `small`): a 2:55 recording reached the composer as its first 664 characters
@@ -256,9 +252,8 @@ one for the full text, a player for the recording, copy and download.
 - From the terminal: `bb voice-ink history`, `bb voice-ink show <id>`,
   `bb voice-ink forget <id>|--all`. `bb voice-ink last` prints the most recent
   transcript.
-- Only bb's own microphone button is recorded. The plugin's streaming button
-  sends speech in pieces as you talk, and a list of half-sentences would be
-  worse than no list.
+- History also stores each streaming segment and file transcription. Open a
+  failed or empty entry with audio and choose **Retry** to transcribe it again.
 
 Audio and text live in `<host data dir>/history/`, and nothing leaves the
 machine. Retention is two settings — *Keep at most N dictations* (200) and
@@ -279,7 +274,7 @@ turns the whole thing off, which also stops the recordings from being written.
 | Spoken language | `auto`, `ru`, `en` — naming the language avoids misdetection on short phrases |
 | Vocabulary hints | names and terms fed to the model as context, one line |
 | Precision | `int8` (CPU), `int8_float32`, `float32` |
-| CPU cores recognition may use | the ceiling, default `2`; the plugin decides how to spend it (one pass with that many threads, or several parallel passes once there are at least four cores) |
+| CPU cores recognition may use | a number (default `2`) or `auto` for half the recognition host’s logical CPUs, rounded down and limited to 4–8 threads |
 | Batch size | off by default: batching hands the model VAD-split chunks whose opening words the smaller models drop |
 | Show this plugin's own microphone button | a second, streaming button in the composer next to bb's own |
 | Python interpreter | absolute path when `faster-whisper` lives in a virtualenv |
@@ -293,15 +288,10 @@ configuration.
 
 ## Sharing the machine
 
-bb, the agents and everything else live on the same box, so recognition is
-capped and de-prioritized rather than allowed to take what it likes:
-
-- **CPU cores recognition may use** (default `2`) is a hard ceiling: threads per
-  pass times parallel passes never exceeds it, and the numeric libraries under
-  ONNX and NumPy are pinned to the same number before they load. Measured while
-  transcribing: 190% of one core on a four-core machine.
-- The worker runs at a **lowered priority** (nice 10), so when the machine is
-  busy the agents and the bb server get the cores first.
+A numeric **CPU cores recognition may use** setting caps the thread budget.
+With `auto`, the recognition host chooses the thread count and runs one pass
+at a time. On Windows, whisper.cpp runs at normal priority. On other platforms
+the plugin requests nice 10 so other applications can use the CPU first.
 
 ## Conversation mode
 

@@ -1,10 +1,6 @@
 // History — every dictation this machine heard, newest first.
 //
-// It is not a convenience list. bb waits seventy seconds for a transcription;
-// a long dictation can take longer, so the composer gets what was ready and
-// the rest only exists here. That is why an entry whose
-// text outran the composer is called out, and why the list keeps refreshing
-// while something is still being recognized.
+// The panel refreshes while recognition continues in the background.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc, type PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
@@ -39,6 +35,9 @@ const messages = defineMessages(
     at: (day: string, time: string) => `${day} at ${time}`,
     transcribing: "transcribing",
     failed: "failed",
+    retry: "Retry",
+    retryStarted: "Transcription restarted",
+    retryFailed: "Could not retry",
     cutShortHint:
       "bb stopped waiting before recognition finished — the composer only got the beginning of this text.",
     cutShort: "only part reached the composer",
@@ -61,6 +60,9 @@ const messages = defineMessages(
     at: (day, time) => `${day} в ${time}`,
     transcribing: "распознаётся",
     failed: "ошибка",
+    retry: "Повторить",
+    retryStarted: "Распознавание запущено заново",
+    retryFailed: "Не удалось повторить",
     cutShortHint:
       "bb перестал ждать до конца распознавания — в поле ввода попало только начало этого текста.",
     cutShort: "в поле ввода попала только часть",
@@ -115,7 +117,7 @@ function StatusBadge({ entry, lang }: { entry: HistoryEntry; lang: Lang }) {
   if (entry.status === "running") {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-state-hover px-2 py-0.5 text-[11px] text-muted-foreground">
-        <Icon aria-hidden className="size-3 animate-spin" name="Loading" />
+        <Icon aria-hidden className="size-3 animate-spin motion-reduce:animate-none" name="Loading" />
         {t.transcribing}
       </span>
     );
@@ -216,6 +218,21 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
     }
   }, []);
 
+  const [retrying, setRetrying] = useState<string | null>(null);
+  async function retry(id: string) {
+    setRetrying(id);
+    try {
+      const result = await rpc.call("history_retry", { id });
+      if (!result.ok) throw new Error(result.message);
+      toast.success(messagesNow(messages).retryStarted);
+      await load({ quiet: true });
+    } catch {
+      toast.error(messagesNow(messages).retryFailed);
+    } finally {
+      setRetrying(null);
+    }
+  }
+
   const remove = useCallback(
     async (entry: HistoryEntry) => {
       try {
@@ -259,7 +276,7 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
         >
           <Icon
             aria-hidden
-            className={cn("size-4", loading && "animate-spin")}
+            className={cn("size-4", loading && "animate-spin motion-reduce:animate-none")}
             name={loading ? "Loading" : "ArrowReloadHorizontal"}
           />
         </button>
@@ -351,6 +368,18 @@ export function HistoryPanel({ subPath }: PluginNavPanelProps) {
                           />
                           {copiedId === entry.id ? t.copied : t.copy}
                         </button>
+                        {entry.audioFile !== null && (entry.status === "failed" ||
+                          (entry.status === "done" && entry.text.trim() === "")) && (
+                          <button
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs text-foreground hover:bg-state-hover disabled:opacity-50"
+                            disabled={retrying !== null}
+                            onClick={() => void retry(entry.id)}
+                            type="button"
+                          >
+                            <Icon aria-hidden className="size-3.5" name="ArrowReloadHorizontal" />
+                            {t.retry}
+                          </button>
+                        )}
                         <a
                           className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-state-hover"
                           download={entry.audioFile ?? undefined}

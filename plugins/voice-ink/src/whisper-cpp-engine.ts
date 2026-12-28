@@ -19,7 +19,7 @@ import type { EngineConfig, EngineStatus, TranscriptionResult, WhisperCppConfig 
 import { AssetStore, findFile, type AssetProgress, type AssetSpec } from "./assets.js";
 import { AudioFormatError, decodeToMono16k, encodeWav16, SAMPLE_RATE } from "./audio.js";
 import { hasSpeech, splitAtPauses } from "./chunks.js";
-import { failure, JobBoard, type TranscribeArgs } from "./jobs.js";
+import { failure, JobBoard, type TranscribeArgs, type TranscriptionProgress } from "./jobs.js";
 
 interface WorkerLease {
   dispose(): Promise<void>;
@@ -106,6 +106,7 @@ export class WhisperCppEngine {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private active = 0;
+  private disposed = false;
 
   constructor(private readonly options: WhisperCppEngineOptions) {
     this.models = new AssetStore(join(options.dataDir, "whisper-cpp", "models"));
@@ -212,12 +213,23 @@ export class WhisperCppEngine {
       const status = this.status();
       return failure("service_unavailable", status.message ?? "the speech model is not downloaded yet");
     }
-    return this.board.transcribe(args, config.language, (onPartial) => this.run(args, config, onPartial));
+    // A retry RPC can return before decoding finishes. Reserve the worker
+    // while the call context is still valid, including across a crash restart.
+    this.retain();
+    try {
+      return await this.board.transcribe(args, config.language, (onPartial, onProgress) =>
+        this.run(args, config, onPartial, onProgress),
+      );
+    } finally {
+      this.releaseIfIdle();
+    }
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     this.clearRetry();
     await this.stop("host worker shutting down");
+    this.releaseIfIdle();
   }
 
   // --- assets --------------------------------------------------------------
@@ -237,6 +249,7 @@ export class WhisperCppEngine {
     if (this.assetsTask !== null) return;
     const error = this.assetError;
     if (!force && error !== null && Date.now() - error.at < retryDelay(error.permanent)) return;
+    this.retain();
     void this.ensureAssets(config).catch(() => {});
   }
 
@@ -301,28 +314,43 @@ export class WhisperCppEngine {
       () => {
         this.assetError = null;
         this.clearRetry();
+        void this.warmUpInBackground(config);
       },
       (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         const permanent = Boolean((error as { permanent?: boolean } | null)?.permanent);
         this.assetError = { message, at: Date.now(), permanent };
         this.options.log("speech engine download failed", { message, permanent });
-        this.scheduleRetry(permanent);
+        if (!this.disposed) this.scheduleRetry(permanent);
       },
     ).finally(() => {
       this.assetsTask = null;
       this.progress = null;
+      this.releaseIfIdle();
     });
     return task;
   }
 
   // --- the server ----------------------------------------------------------
 
+  private async warmUpInBackground(config: EngineConfig): Promise<void> {
+    if (this.disposed || this.presentAssets() === null) return;
+    try {
+      await this.ensureStarted(this.config ?? config);
+    } catch (error) {
+      this.options.log("background warm-up failed", { message: String(error) });
+      this.state = "idle";
+      this.message = null;
+    }
+  }
+
   private ensureStarted(config: EngineConfig): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error("speech engine has stopped"));
     if (this.child !== null && this.state === "ready") return Promise.resolve();
     if (this.starting !== null) return this.starting;
     const startup = this.start(config).finally(() => {
       this.starting = null;
+      this.releaseIfIdle();
     });
     this.starting = startup;
     return startup;
@@ -333,7 +361,10 @@ export class WhisperCppEngine {
     this.state = "loading";
     this.message = null;
     const port = await freePort();
-    const threads = Math.max(1, config.threads * config.parallel);
+    if (this.disposed) throw new Error("speech engine has stopped");
+    const threads = config.threads > 0
+      ? Math.max(1, config.threads * config.parallel)
+      : Math.min(8, Math.max(4, Math.floor((os.cpus().length || 4) / 2)));
     const args = [
       "-m",
       assets.model,
@@ -346,6 +377,7 @@ export class WhisperCppEngine {
       "-l",
       config.language ?? "auto",
     ];
+    this.retain();
     const child = spawn(assets.server, args, {
       cwd: dirname(assets.server),
       stdio: ["ignore", "pipe", "pipe"],
@@ -359,11 +391,10 @@ export class WhisperCppEngine {
     this.serverPath = assets.server;
     this.outputTail = [];
     try {
-      if (child.pid !== undefined) os.setPriority(child.pid, 10);
+      if (process.platform !== "win32" && child.pid !== undefined) os.setPriority(child.pid, 10);
     } catch {
       // Priorities are advisory.
     }
-    this.lease = this.options.retainWorker();
     const keep = (chunk: Buffer) => {
       for (const line of chunk.toString("utf8").split("\n")) {
         if (line.trim() === "") continue;
@@ -389,13 +420,16 @@ export class WhisperCppEngine {
     });
     exited.catch(() => {});
 
+    const startup = new AbortController();
     try {
-      await Promise.race([waitHealthy(port, READY_TIMEOUT_MS), exited]);
+      await Promise.race([waitHealthy(port, READY_TIMEOUT_MS, startup.signal), exited]);
     } catch (error) {
       await this.stop("startup failed");
       this.state = "failed";
       this.message = error instanceof Error ? error.message : String(error);
       throw error;
+    } finally {
+      startup.abort();
     }
     this.state = "ready";
     this.options.log("speech engine ready", { model: basename(assets.model), threads, port });
@@ -414,6 +448,20 @@ export class WhisperCppEngine {
     this.state = this.state === "ready" ? "idle" : this.state;
     this.message = reason;
     this.clearIdleUnload();
+    this.releaseIfIdle();
+  }
+
+  private retain(): void {
+    try {
+      this.lease ??= this.options.retainWorker();
+    } catch (error) {
+      // A scheduled retry may run after the original host call has ended.
+      this.options.log("could not retain speech worker", { message: String(error) });
+    }
+  }
+
+  private releaseIfIdle(): void {
+    if (!this.disposed && (this.child || this.starting || this.assetsTask || this.active > 0)) return;
     const lease = this.lease;
     this.lease = null;
     void lease?.dispose().catch(() => {});
@@ -433,6 +481,7 @@ export class WhisperCppEngine {
     args: TranscribeArgs,
     config: EngineConfig,
     onPartial: (text: string) => void,
+    onProgress: (progress: TranscriptionProgress) => void,
   ): Promise<TranscriptionResult> {
     const started = Date.now();
     let samples: Float32Array;
@@ -443,7 +492,12 @@ export class WhisperCppEngine {
       return failure("request_failed", error instanceof AudioFormatError ? message : `could not read the recording: ${message}`);
     }
     const audioSec = round(samples.length / SAMPLE_RATE);
-    if (samples.length === 0 || !hasSpeech(samples)) {
+    const speechPieces = splitAtPauses(samples).filter((piece) =>
+      hasSpeech(samples.subarray(piece.start, piece.end)),
+    );
+    const piecesTotal = speechPieces.length;
+    onProgress({ piecesDone: 0, piecesTotal, partialText: "" });
+    if (piecesTotal === 0) {
       return { ok: true, text: "", audioSec, elapsedSec: round((Date.now() - started) / 1000) };
     }
 
@@ -459,10 +513,9 @@ export class WhisperCppEngine {
     this.active++;
     this.clearIdleUnload();
     try {
-      for (const piece of splitAtPauses(samples)) {
+      for (const [i, piece] of speechPieces.entries()) {
         const audio = samples.subarray(piece.start, piece.end);
-        if (!hasSpeech(audio)) continue;
-        const segments = await this.enqueue(() => this.infer(audio, language, prompt));
+        const segments = await this.enqueue(() => this.infer(audio, language, prompt, config));
         if (piece.pauseBeforeSec >= config.paragraphPauseSec && (paragraphs.at(-1)?.length ?? 0) > 0) {
           paragraphs.push([]);
         }
@@ -479,12 +532,15 @@ export class WhisperCppEngine {
           paragraphs.at(-1)?.push(previousEnd === null ? ` ${segment.text}` : segment.text);
           previousEnd = segment.end;
         }
-        onPartial(joinParagraphs(paragraphs));
+        const partialText = joinParagraphs(paragraphs);
+        onProgress({ piecesDone: i + 1, piecesTotal, partialText });
+        onPartial(partialText);
       }
     } catch (error) {
       return failure("service_unavailable", error instanceof Error ? error.message : String(error));
     } finally {
       this.active--;
+      this.releaseIfIdle();
       this.scheduleIdleUnload();
     }
     return {
@@ -502,13 +558,25 @@ export class WhisperCppEngine {
   }
 
   /** One piece through the server: WAV in, segments with timestamps out. */
-  private async infer(audio: Float32Array, language: string | null, prompt: string): Promise<Segment[]> {
+  private async infer(
+    audio: Float32Array,
+    language: string | null,
+    prompt: string,
+    config: EngineConfig,
+    retry = true,
+  ): Promise<Segment[]> {
+    if (this.child === null && retry) {
+      await this.ensureStarted(config);
+      retry = false;
+    }
     const port = this.port;
     if (port === null || this.child === null) throw new Error("the speech engine is not running");
     const form = new FormData();
     form.set("file", new Blob([new Uint8Array(encodeWav16(audio))], { type: "audio/wav" }), "piece.wav");
     form.set("response_format", "verbose_json");
     form.set("temperature", "0.2");
+    form.set("best_of", "1");
+    form.set("temperature_inc", "0");
     form.set("language", language ?? "auto");
     if (prompt !== "") form.set("prompt", prompt);
     let response: Response;
@@ -521,7 +589,15 @@ export class WhisperCppEngine {
       });
       body = await response.text();
     } catch (error) {
-      if ((error as { name?: string } | null)?.name !== "TimeoutError") throw error;
+      if ((error as { name?: string } | null)?.name !== "TimeoutError") {
+        const failure = error as { code?: string; cause?: { code?: string }; message?: string };
+        const disconnected = this.child === null || failure.message === "fetch failed" ||
+          ["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET", "EPIPE"].includes(failure.cause?.code ?? failure.code ?? "");
+        if (!retry || !disconnected || this.disposed) throw error;
+        await this.stop("speech engine connection lost");
+        await this.ensureStarted(config);
+        return this.infer(audio, language, prompt, config, false);
+      }
       // A server stuck on one piece would hold every later dictation behind it.
       await this.stop("a piece took too long");
       throw new Error(
@@ -659,9 +735,9 @@ async function terminate(child: ChildProcess, graceMs: number): Promise<void> {
   clearTimeout(timer);
 }
 
-async function waitHealthy(port: number, timeoutMs: number): Promise<void> {
+async function waitHealthy(port: number, timeoutMs: number, signal: AbortSignal): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (!signal.aborted && Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2_000) });
       await response.body?.cancel().catch(() => {});

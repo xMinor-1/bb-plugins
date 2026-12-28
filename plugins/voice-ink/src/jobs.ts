@@ -29,7 +29,17 @@ export function isFailureCode(value: unknown): value is FailureCode {
   );
 }
 
+export interface TranscriptionProgress {
+  piecesDone: number;
+  piecesTotal: number;
+  partialText: string;
+}
+
 export interface TranscribeArgs {
+  onProgress?: (progress: TranscriptionProgress) => void;
+  preferHandoff?: boolean;
+  /** A manual retry of an empty transcript must run recognition again. */
+  retry?: boolean;
   audioBase64: string;
   mimeType: string;
   language: string | null;
@@ -50,6 +60,8 @@ interface TranscriptionJob {
   finishedAt: number | null;
   /** What has been recognized so far; handed over when the budget runs out. */
   partial: string | null;
+  piecesDone: number;
+  piecesTotal: number;
 }
 
 /**
@@ -80,7 +92,10 @@ export class JobBoard {
   transcribe(
     args: TranscribeArgs,
     defaultLanguage: string | null,
-    run: (onPartial: (text: string) => void) => Promise<TranscriptionResult>,
+    run: (
+      onPartial: (text: string) => void,
+      onProgress: (progress: TranscriptionProgress) => void,
+    ) => Promise<TranscriptionResult>,
   ): Promise<TranscriptionResult> {
     const key = createHash("sha256")
       .update(args.audioBase64)
@@ -89,31 +104,42 @@ export class JobBoard {
 
     this.forgetStale();
     let job = this.jobs.get(key);
-    if (job === undefined) {
+    if (job === undefined || (args.retry && job.finishedAt !== null)) {
       const created: TranscriptionJob = {
         work: null as unknown as Promise<TranscriptionResult>,
         startedAt: Date.now(),
         finishedAt: null,
         partial: null,
+        piecesDone: 0,
+        piecesTotal: 0,
       };
-      created.work = run((text) => {
-        created.partial = text;
-      });
       this.jobs.set(key, created);
-      void created.work.then(
-        (result) => {
-          created.finishedAt = Date.now();
-          if (result.ok && result.text.trim() !== "") this.lastText = result.text;
-          args.onSettled?.(result);
-        },
-        (error: unknown) => {
-          created.finishedAt = Date.now();
-          args.onSettled?.(
-            failure("service_unavailable", error instanceof Error ? error.message : String(error)),
-          );
-        },
-      );
+      created.work = Promise.resolve()
+        .then(() => run(
+          (text) => { created.partial = text; },
+          (progress) => {
+            created.piecesDone = progress.piecesDone;
+            created.piecesTotal = progress.piecesTotal;
+            created.partial = progress.partialText;
+            args.onProgress?.(progress);
+          },
+        ))
+        .catch((error: unknown) =>
+          failure("service_unavailable", error instanceof Error ? error.message : String(error)),
+        );
+      void created.work.then((result) => {
+        created.finishedAt = Date.now();
+        if (!result.ok) this.jobs.delete(key);
+        else if (result.text.trim() !== "") this.lastText = result.text;
+        return args.onSettled?.(result);
+      }).catch((error) => console.warn("[voice-ink] settlement failed", error));
       job = created;
+    } else if (job.finishedAt === null) {
+      args.onProgress?.({
+        piecesDone: job.piecesDone,
+        piecesTotal: job.piecesTotal,
+        partialText: job.partial ?? "",
+      });
     }
 
     const running = job;
@@ -123,10 +149,11 @@ export class JobBoard {
       running.work,
       new Promise<TranscriptionResult>((resolve) => {
         const timer = setTimeout(() => {
-          // bb 0.46 and later ask once and do not retry, so the caller gets
-          // what has been recognized so far — a long dictation should not be
-          // lost because the last sentence was still running. With nothing yet,
-          // it is a timeout, and the job carries on for `onSettled`.
+          if (args.preferHandoff) {
+            resolve({ ok: false, code: "handed_off", message: "Transcription continues in the background" });
+            return;
+          }
+          // Clients without a composer can still use the recognized prefix.
           const partial = running.partial;
           if (partial !== null && partial.trim() !== "") {
             resolve({ ok: true, text: partial.trim(), audioSec: 0, elapsedSec: 0, partial: true });

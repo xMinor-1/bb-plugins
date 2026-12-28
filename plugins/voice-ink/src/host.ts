@@ -11,8 +11,10 @@ import {
   type EngineConfig,
   type EngineStatus,
   type HistoryEntry,
+  type PendingDictation,
   type TranscriptionResult,
 } from "../contract.js";
+import type { TranscribeArgs } from "./jobs.js";
 import { TranscriptHistory } from "./history.js";
 import { polishTranscript } from "./polish.js";
 import { QuickVoice } from "./quick-voice.js";
@@ -200,78 +202,186 @@ async function readStoredConfig(dataDir: string): Promise<EngineConfig> {
   }
 }
 
-type RecordingResult =
-  | { ok: true; text: string }
-  | { ok: false; code: string; message: string };
+const PENDING_WINDOW_MS = 30 * 60_000;
+const activeProgress = new Map<string, { piecesDone: number; piecesTotal: number; startedAt: number }>();
+const dismissedIds = new Set<string>();
+const handedOffIds = new Set<string>();
+const retriedAt = new Map<string, number>();
+
+function logArchiveError(error: unknown): void {
+  console.warn(`[voice-ink] history write failed: ${String(error)}`);
+}
+
+async function beginRecording(
+  archive: TranscriptHistory,
+  active: Engine,
+  input: { audioBase64: string; mimeType: string },
+  source: HistoryEntry["source"],
+): Promise<string | null> {
+  try {
+    return await archive.begin({
+      audio: Buffer.from(input.audioBase64, "base64"),
+      mimeType: input.mimeType,
+      model: active.status().model ?? DEFAULT_CONFIG.model,
+      source,
+    });
+  } catch (error) {
+    logArchiveError(error);
+    return null;
+  }
+}
+
+/** A caller and the eventual job share a single polish and archive write. */
+async function recognize(
+  active: Engine,
+  archive: TranscriptHistory,
+  id: string | null,
+  args: TranscribeArgs,
+  mode: "voice" | "segment" | "retry",
+): Promise<TranscriptionResult> {
+  const startedAt = Date.now();
+  const deadline = startedAt + args.timeoutMs;
+  const config = active.currentConfig();
+  const progress = (id === null ? undefined : activeProgress.get(id)) ??
+    { piecesDone: 0, piecesTotal: 0, startedAt };
+  if (id !== null && mode !== "segment") activeProgress.set(id, progress);
+
+  async function finish(result: TranscriptionResult, background: boolean): Promise<TranscriptionResult> {
+    try {
+      if (!result.ok) {
+        await archive.fail(id, result.message).catch(logArchiveError);
+        return result;
+      }
+      const budget = background ? BACKGROUND_POLISH_MS : mode === "segment" ? 30_000 : deadline - Date.now();
+      const text = config === null ? result.text : await polish(result.text, config, budget);
+      const write = archive.complete(id, {
+        text, durationSec: result.audioSec, elapsedSec: result.elapsedSec,
+        delivered: !background || (id !== null && dismissedIds.has(id)),
+      }).catch(logArchiveError);
+      // A Windows file lock must not consume the last seconds of bb's wait.
+      if (background || mode !== "voice" || deadline - Date.now() > 2_000) await write;
+      return { ...result, text };
+    } finally {
+      if (id !== null && activeProgress.get(id) === progress) activeProgress.delete(id);
+    }
+  }
+
+  // onSettled can run before the caller resumes, or long after a timeout.
+  // Cache hits and preflight failures return directly without a callback.
+  let settled: TranscriptionResult | undefined;
+  let waitingForFinish = false;
+  const result = await active.transcribe({
+    ...args,
+    onProgress: ({ piecesDone, piecesTotal }) => {
+      progress.piecesDone = piecesDone;
+      progress.piecesTotal = piecesTotal;
+    },
+    onSettled: (final) => {
+      if (waitingForFinish) void finish(final, true).catch(logArchiveError);
+      else settled = final;
+    },
+  }).catch((error: unknown) => ({ ok: false as const, code: "service_unavailable", message: String(error) }));
+
+  const continues = result.ok ? result.partial : result.code === "handed_off" || result.code === "timeout";
+  if (!continues) return finish(result, mode === "retry");
+  waitingForFinish = true;
+  if (settled) void finish(settled, true).catch(logArchiveError);
+  if (!result.ok) return result;
+  const text = config === null ? result.text : await polish(result.text, config, deadline - Date.now());
+  void archive.markDelivered(id, text.length).catch(logArchiveError);
+  return { ...result, text };
+}
+
+async function pending(archive: TranscriptHistory): Promise<PendingDictation[]> {
+  const { entries } = await archive.list({ query: "", offset: 0, limit: Number.MAX_SAFE_INTEGER });
+  const cutoff = Date.now() - PENDING_WINDOW_MS;
+  const items: PendingDictation[] = [];
+  const recent = new Set<string>();
+  for (const entry of entries) {
+    const { id, status, durationSec, text, error, deliveredChars } = entry;
+    const progress = activeProgress.get(id);
+    const createdAt = retriedAt.get(id) ?? entry.createdAt;
+    if (!progress && createdAt < cutoff) continue;
+    recent.add(id);
+    if (dismissedIds.has(id) || (entry.source !== "voice" && !handedOffIds.has(id))) continue;
+    if (status === "done" && (!text.trim() || (deliveredChars !== null && deliveredChars >= text.length))) continue;
+    if (status === "failed" && deliveredChars !== null) continue;
+    items.push({
+      id, status, createdAt, durationSec, text, error,
+      piecesDone: progress?.piecesDone ?? 0,
+      piecesTotal: progress?.piecesTotal ?? 0,
+    });
+  }
+  for (const id of dismissedIds) if (!recent.has(id)) dismissedIds.delete(id);
+  for (const id of handedOffIds) if (!recent.has(id)) handedOffIds.delete(id);
+  for (const id of retriedAt.keys()) if (!recent.has(id)) retriedAt.delete(id);
+  return items;
+}
 
 export default experimental_defineHostEntry({
   contract: voiceHostContract,
   handlers: {
-    "voice.transcribeRecording": async (input, context): Promise<RecordingResult> => {
+    "voice.transcribeRecording": async (input, context) => {
+      const deadline = Date.now() + input.timeoutMs - TIMEOUT_GRACE_MS;
       const active = await engineFor(context as HostContext);
       const archive = historyFor(context as HostContext);
-      const deadline = Date.now() + input.timeoutMs - TIMEOUT_GRACE_MS;
-
-      // The recording is filed before recognition starts, so it survives a
-      // caller that walks away, a failed pass and a restarted worker alike.
-      const entryId = await archive
-        .begin({
-          audio: Buffer.from(input.audioBase64, "base64"),
-          mimeType: input.mimeType,
-          model: active.status().model ?? DEFAULT_CONFIG.model,
-          source: "voice",
-        })
-        .catch(() => null);
-
-      const result = await active.transcribe({
+      const entryId = await beginRecording(archive, active, input, "voice");
+      const result = await recognize(active, archive, entryId, {
         audioBase64: input.audioBase64,
         mimeType: input.mimeType,
         language: null,
         prompt: input.prompt,
-        timeoutMs: Math.max(1_000, input.timeoutMs - TIMEOUT_GRACE_MS),
-        // Runs when recognition finishes, which for a long dictation is well
-        // after bb has given up: this is the path the lost text used to take.
-        onSettled: (settled) => {
-          void (async () => {
-            if (!settled.ok) {
-              await archive.fail(entryId, settled.message);
-              return;
-            }
-            const config = active.currentConfig();
-            const text =
-              config === null
-                ? settled.text
-                : await polish(settled.text, config, BACKGROUND_POLISH_MS);
-            await archive.complete(entryId, {
-              text,
-              durationSec: settled.audioSec,
-              elapsedSec: settled.elapsedSec,
-            });
-          })().catch((error: unknown) => {
-            console.log(`[voice-ink] history write failed: ${String(error)}`);
-          });
-        },
-      });
-      console.log(
-        `[voice-ink] transcribe ${result.ok ? "ok" : result.code}: ` +
-          `${result.ok ? `${result.audioSec}s audio in ${result.elapsedSec}s` : result.message}`,
-      );
+        timeoutMs: Math.max(1_000, deadline - Date.now()),
+        preferHandoff: input.allowHandoff === true && entryId !== null,
+      }, "voice");
       if (!result.ok) {
-        // A timeout is bb giving up, not recognition failing: the job runs on
-        // and `onSettled` above files its result. Marking the entry failed here
-        // would show "failed" in the panel for work that is still going.
-        if (result.code !== "timeout") {
-          await archive.fail(entryId, result.message).catch(() => {});
-        }
-        return { ok: false, code: result.code, message: result.message };
+        if (result.code !== "handed_off" || entryId === null) return result;
+        dismissedIds.delete(entryId);
+        handedOffIds.add(entryId);
+        const progress = activeProgress.get(entryId);
+        return {
+          ok: true as const, handedOff: true as const, entryId,
+          piecesDone: progress?.piecesDone ?? 0,
+          piecesTotal: progress?.piecesTotal ?? 0,
+        };
       }
-      const config = active.currentConfig();
-      const polished =
-        config === null ? result.text : await polish(result.text, config, deadline - Date.now());
-      await archive.markDelivered(entryId, polished.length).catch(() => {});
-      // A partial transcript reads like a finished one, so it says otherwise.
-      const text = result.partial === true ? `${polished}${PARTIAL_NOTE}` : polished;
-      return { ok: true, text };
+      return { ok: true as const, text: result.partial ? result.text + PARTIAL_NOTE : result.text };
+    },
+
+    "voice.pending": async (_input, context) => ({
+      items: await pending(historyFor(context as HostContext)),
+    }),
+
+    "voice.history.markDelivered": async ({ id, chars, dismiss }, context) => {
+      const archive = historyFor(context as HostContext);
+      const entry = await archive.get(id);
+      if (entry !== null) {
+        const delivered = dismiss ? Math.max(chars, entry.text.length) : chars;
+        if (dismiss || entry.status === "failed" || delivered >= entry.text.length) {
+          dismissedIds.add(id);
+          handedOffIds.delete(id);
+        }
+        await archive.markDelivered(id, delivered);
+      }
+      return { ok: true as const };
+    },
+
+    "voice.history.retry": async ({ id }, context) => {
+      const archive = historyFor(context as HostContext);
+      const audio = await archive.readAudio(id);
+      if (!audio) return { ok: false as const, message: "Audio recording is no longer available" };
+      const active = await engineFor(context as HostContext);
+      if (activeProgress.has(id)) return { ok: false as const, message: "Recording is already being transcribed" };
+      const reopened = await archive.reopen(id);
+      if (!reopened) return { ok: false as const, message: "Could not reopen history entry" };
+      retriedAt.set(id, Date.now());
+      handedOffIds.add(id);
+      dismissedIds.delete(id);
+      void recognize(active, archive, id, {
+        audioBase64: audio.bytes.toString("base64"), mimeType: audio.mimeType,
+        language: null, prompt: null, timeoutMs: SEGMENT_TIMEOUT_MS, retry: true, preferHandoff: true,
+      }, "retry").catch(logArchiveError);
+      return { ok: true as const, entryId: id };
     },
 
     "voice.quick": async ({ prompt, model, claudePath, timeoutMs }, context) =>
@@ -329,24 +439,24 @@ export default experimental_defineHostEntry({
 
     "voice.transcribeSegment": async (input, context): Promise<TranscriptionResult> => {
       const active = await engineFor(context as HostContext);
-      const result = await active.transcribe({
+      const archive = historyFor(context as HostContext);
+      const entryId = await beginRecording(archive, active, input, "segment");
+      return recognize(active, archive, entryId, {
         audioBase64: input.audioBase64,
         mimeType: input.mimeType,
         language: input.language,
         prompt: null,
         timeoutMs: SEGMENT_TIMEOUT_MS,
-      });
-      if (!result.ok) return result;
-      const config = active.currentConfig();
-      return {
-        ...result,
-        text: config === null ? result.text : await polish(result.text, config, 30_000),
-      };
+      }, "segment");
     },
   },
   dispose: async () => {
     await engine?.dispose();
     engine = null;
     history = null;
+    activeProgress.clear();
+    dismissedIds.clear();
+    retriedAt.clear();
+    handedOffIds.clear();
   },
 });
