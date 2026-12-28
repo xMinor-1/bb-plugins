@@ -263,7 +263,7 @@ export class WhisperEngine {
         "--compute-type",
         config.computeType,
         "--threads",
-        String(config.threads),
+        String(config.threads || Math.min(8, Math.max(4, Math.floor((os.cpus().length || 4) / 2)))),
         "--batch-size",
         String(config.batchSize),
         "--download-root",
@@ -285,7 +285,7 @@ export class WhisperEngine {
     // Recognition is background work by nature: when the machine is busy, the
     // agents and the bb server should get the cores first.
     try {
-      if (child.pid !== undefined) os.setPriority(child.pid, 10);
+      if (process.platform !== "win32" && child.pid !== undefined) os.setPriority(child.pid, 10);
     } catch {
       // Priorities are advisory; failing to lower one changes nothing else.
     }

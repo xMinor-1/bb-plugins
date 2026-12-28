@@ -38,6 +38,13 @@ export interface HistoryListResult {
   total: number;
 }
 
+interface Recording {
+  audio: Buffer;
+  mimeType: string;
+  model: string;
+  source: HistoryEntry["source"];
+}
+
 function extensionFor(mimeType: string): string {
   const type = mimeType.toLowerCase();
   if (type.includes("webm")) return ".webm";
@@ -48,9 +55,40 @@ function extensionFor(mimeType: string): string {
   return ".bin";
 }
 
+/** Windows scanners can briefly lock an index even after its writer has closed it. */
+export async function renameWithRetry(
+  scratch: string,
+  target: string,
+  fallbackContent: string,
+  move = rename,
+  sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await move(scratch, target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+        await rm(scratch, { force: true }).catch(() => {});
+        throw error;
+      }
+      if (attempt === 6) break;
+      await sleep(30 * 2 ** attempt);
+    }
+  }
+  try {
+    await writeFile(target, fallbackContent, "utf8");
+  } finally {
+    await rm(scratch, { force: true }).catch(() => {});
+  }
+}
+
 export class TranscriptHistory {
   private readonly dir: string;
   private entries: HistoryEntry[] | null = null;
+  private loading: Promise<HistoryEntry[]> | null = null;
+  private readonly filing = new Map<string, Promise<string>>();
   /** Writes are serialized: two recognitions can finish at the same moment. */
   private writing: Promise<void> = Promise.resolve();
   private policy: HistoryPolicy = { enabled: true, maxEntries: 200, maxAgeDays: 30 };
@@ -75,19 +113,26 @@ export class TranscriptHistory {
    *
    * Returns the id of the entry to fill in later, or null when history is off.
    */
-  async begin(args: {
-    audio: Buffer;
-    mimeType: string;
-    model: string;
-    source: HistoryEntry["source"];
-  }): Promise<string | null> {
+  async begin(args: Recording): Promise<string | null> {
     if (!this.policy.enabled) return null;
     const digest = createHash("sha256").update(args.audio).digest("hex");
+    const key = `${args.source}:${digest}`;
+    const inFlight = this.filing.get(key);
+    if (inFlight) return inFlight;
+    const task = this.fileRecording(args, digest).finally(() => this.filing.delete(key));
+    this.filing.set(key, task);
+    return task;
+  }
+
+  private async fileRecording(args: Recording, digest: string): Promise<string> {
     const existing = (await this.load()).find(
       (entry) =>
-        entry.audioDigest === digest && Date.now() - entry.createdAt < SAME_AUDIO_WINDOW_MS,
+        entry.source === args.source && entry.audioDigest === digest && Date.now() - entry.createdAt < SAME_AUDIO_WINDOW_MS,
     );
-    if (existing !== undefined) return existing.id;
+    if (existing !== undefined) {
+      if (existing.status === "failed") await this.reopen(existing.id);
+      return existing.id;
+    }
 
     const id = randomUUID();
     const audioFile = `${id}${extensionFor(args.mimeType)}`;
@@ -109,20 +154,41 @@ export class TranscriptHistory {
       audioDigest: digest,
       error: null,
     };
-    await this.mutate((entries) => this.pruned([entry, ...entries]));
+    // mutate updates the in-memory index first. Keep the audio and let the next
+    // write (usually completion) persist the entire index if this one fails.
+    await this.mutate((entries) => this.pruned([entry, ...entries])).catch((error) => {
+      console.warn(`[voice-ink] could not index recording ${audioFile}: ${String(error)}`);
+    });
     return id;
+  }
+
+  async reopen(id: string): Promise<HistoryEntry | null> {
+    let reopened: HistoryEntry | null = null;
+    await this.patch(id, (entry) => {
+      if (entry.audioFile === null) return entry;
+      reopened = { ...entry, status: "running", error: null, deliveredChars: null, text: "" };
+      return reopened;
+    }).catch((error) => {
+      // As in begin(), a later completion can persist a failed index update.
+      console.warn(`[voice-ink] could not index retry: ${String(error)}`);
+    });
+    return reopened;
   }
 
   /** Recognition finished: store the transcript people will actually read. */
   async complete(
     id: string | null,
-    fields: { text: string; durationSec: number; elapsedSec: number },
+    fields: { text: string; durationSec: number; elapsedSec: number; delivered?: boolean },
   ): Promise<void> {
     if (id === null) return;
     await this.patch(id, (entry) => ({
       ...entry,
       status: "done",
       text: fields.text,
+      // Publish text and synchronous delivery together so a poll cannot claim it twice.
+      deliveredChars: fields.delivered
+        ? Math.max(entry.deliveredChars ?? 0, fields.text.length)
+        : entry.deliveredChars,
       durationSec: fields.durationSec,
       elapsedSec: fields.elapsedSec,
       error: null,
@@ -239,6 +305,11 @@ export class TranscriptHistory {
 
   private async load(): Promise<HistoryEntry[]> {
     if (this.entries !== null) return this.entries;
+    this.loading ??= this.readIndex().finally(() => { this.loading = null; });
+    return this.loading;
+  }
+
+  private async readIndex(): Promise<HistoryEntry[]> {
     try {
       const raw = await readFile(join(this.dir, "index.json"), "utf8");
       const parsed = JSON.parse(raw) as IndexFile;
@@ -272,8 +343,9 @@ export class TranscriptHistory {
       // Written beside the index and renamed over it: a half-written index
       // would cost every past transcript, not just the one being saved.
       const scratch = join(this.dir, `index.json.${randomUUID()}`);
-      await writeFile(scratch, JSON.stringify(body), "utf8");
-      await rename(scratch, join(this.dir, "index.json"));
+      const content = JSON.stringify(body);
+      await writeFile(scratch, content, "utf8");
+      await renameWithRetry(scratch, join(this.dir, "index.json"), content);
     });
     this.writing = step.catch(() => {});
     await step;

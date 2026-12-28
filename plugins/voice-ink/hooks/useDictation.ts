@@ -3,8 +3,9 @@
 // Segments are recognized in parallel but committed in order, so the draft
 // reads the way it was spoken even when a later segment comes back first.
 import { useCallback, useRef, useState } from "react";
-import { startDictation, toBase64, type DictationSession } from "@/lib/dictation";
-import { describeError, describeFailure, droppedText } from "@/lib/failures";
+import { startDictation, toBase64, type DictationSession } from "../lib/dictation";
+import { describeError, describeFailure, droppedText } from "../lib/failures";
+import { defineMessages, messagesNow } from "../lib/i18n";
 import type { TranscriptionResult } from "@/contract";
 
 export type DictationStatus = "idle" | "listening" | "finishing" | "error";
@@ -20,10 +21,14 @@ interface UseDictationOptions {
 }
 
 /** A segment that has not come back by then is treated as lost, not awaited forever. */
-const SEGMENT_TIMEOUT_MS = 180_000;
+const SEGMENT_TIMEOUT_MS = 600_000;
+const messages = defineMessages(
+  { disconnected: "Microphone disconnected. Dictation stopped." },
+  { disconnected: "Микрофон отключён. Диктовка остановлена." },
+);
 
-function withTimeout<T>(work: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
-  return new Promise<T>((resolve) => {
+export function withTimeout<T>(work: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => resolve(onTimeout()), ms);
     void work.then(
       (value) => {
@@ -32,7 +37,7 @@ function withTimeout<T>(work: Promise<T>, ms: number, onTimeout: () => T): Promi
       },
       (error: unknown) => {
         clearTimeout(timer);
-        throw error;
+        reject(error);
       },
     );
   });
@@ -47,7 +52,7 @@ export function useDictation(options: UseDictationOptions) {
   const [status, setStatus] = useState<DictationStatus>("idle");
   const [level, setLevel] = useState(0);
   const [pending, setPending] = useState(0);
-  const sessionRef = useRef<DictationSession | null>(null);
+  const sessionRef = useRef<Promise<DictationSession> | null>(null);
   const orderRef = useRef<OrderedCommitter>({ next: 0, ready: new Map() });
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -65,47 +70,61 @@ export function useDictation(options: UseDictationOptions) {
 
   const start = useCallback(async () => {
     if (sessionRef.current !== null) return;
-    orderRef.current = { next: 0, ready: new Map() };
+    const order: OrderedCommitter = { next: 0, ready: new Map() };
+    orderRef.current = order;
+    const current = () => orderRef.current === order;
     setStatus("listening");
     setPending(0);
     optionsRef.current.warmUp();
 
     try {
-      sessionRef.current = await startDictation({
-        onLevel: setLevel,
-        onError: (message) => optionsRef.current.onError(message),
+      sessionRef.current = startDictation({
+        onLevel: (value) => { if (current()) setLevel(value); },
+        onError: (message) => { if (current()) optionsRef.current.onError(message); },
+        onTrackEnded: () => {
+          if (!current()) return;
+          sessionRef.current = null;
+          setStatus("idle");
+          setLevel(0);
+          optionsRef.current.onError(messagesNow(messages).disconnected);
+        },
         onSegment: ({ index, wav }) => {
+          if (!current()) return;
           setPending((count) => count + 1);
-          void withTimeout(
-            optionsRef.current.transcribe({
-              audioBase64: toBase64(wav),
-              mimeType: "audio/wav",
-            }),
-            SEGMENT_TIMEOUT_MS,
-            () => ({
-              ok: false as const,
-              code: "dropped",
-              message: droppedText(),
-            }),
-          )
-            .then((result) => {
+          const input = { audioBase64: toBase64(wav), mimeType: "audio/wav" };
+          const recognize = async () => {
+            for (let attempt = 0; attempt < 2 && current(); attempt++) {
+              let result: TranscriptionResult;
+              try {
+                result = await withTimeout<TranscriptionResult>(
+                  optionsRef.current.transcribe(input),
+                  SEGMENT_TIMEOUT_MS,
+                  () => ({ ok: false, code: "dropped", message: droppedText() }),
+                );
+              } catch (error) {
+                if (attempt === 0) continue;
+                throw error;
+              }
+              if (!current()) return;
               if (result.ok) {
                 commit(index, result.text);
-              } else {
-                commit(index, "");
-                optionsRef.current.onError(describeFailure(result.code, result.message));
+                return;
               }
-            })
-            .catch((error: unknown) => {
-              commit(index, "");
-              optionsRef.current.onError(describeError(error));
-            })
-            .finally(() => {
-              setPending((count) => Math.max(0, count - 1));
-            });
+              if (attempt === 1) throw new Error(describeFailure(result.code, result.message));
+            }
+          };
+          void recognize().catch((error: unknown) => {
+            if (!current()) return;
+            commit(index, "");
+            optionsRef.current.onError(describeError(error));
+          }).finally(() => {
+            if (current()) setPending((count) => Math.max(0, count - 1));
+          });
         },
       });
+      await sessionRef.current;
     } catch (error) {
+      if (!current()) return;
       sessionRef.current = null;
       setStatus("error");
       optionsRef.current.onError(describeError(error));
@@ -115,21 +134,25 @@ export function useDictation(options: UseDictationOptions) {
   const stop = useCallback(async () => {
     const session = sessionRef.current;
     if (session === null) return;
-    sessionRef.current = null;
     setStatus("finishing");
     setLevel(0);
-    await session.stop();
+    const opened = await session.catch(() => null);
+    if (!opened || sessionRef.current !== session) return;
+    await opened.stop();
+    if (sessionRef.current !== session) return;
+    sessionRef.current = null;
     setStatus("idle");
   }, []);
 
   const cancel = useCallback(async () => {
     const session = sessionRef.current;
-    if (session === null) return;
     sessionRef.current = null;
-    orderRef.current = { next: Number.MAX_SAFE_INTEGER, ready: new Map() };
+    orderRef.current = { next: 0, ready: new Map() };
+    setPending(0);
     setLevel(0);
     setStatus("idle");
-    await session.cancel();
+    const opened = await session?.catch(() => null);
+    await opened?.cancel();
   }, []);
 
   return { status, level, pending, start, stop, cancel };

@@ -24,6 +24,7 @@ import {
   type ConversationTiming,
   type EngineConfig,
   type EngineStatus,
+  type PendingDictation,
   type QuickReplyResult,
   type SpeakResult,
   type SpokenClip,
@@ -43,6 +44,8 @@ const SERVICE_ID = "voice-ink";
  * with what it has just before that, so the composer never gets nothing.
  */
 const VOICE_WAIT_MS = 70_000;
+const COMPOSER_TTL_MS = 150_000;
+const MAX_ACTIVE_COMPOSERS = 64;
 
 /** How long warming up may take: loading the model, not downloading it (that runs in the background). */
 const WARMUP_WAIT_MS = 180_000;
@@ -263,7 +266,7 @@ export default async function plugin(bb: BbPluginApi) {
     // the user caps it in the unit they actually care about: cores.
     cpuCores: {
       type: "string",
-      label: "CPU cores recognition may use",
+      label: 'CPU cores recognition may use (number or "auto")',
       default: "2",
     },
     // Batching shaves about a tenth off long audio but hands the model
@@ -413,7 +416,9 @@ export default async function plugin(bb: BbPluginApi) {
       offline: !values.onlineServices,
       model: MODEL_REPOS[model] ?? model,
       computeType: values.computeType,
-      ...splitCores(parsePositiveInt(values.cpuCores, 2)),
+      ...(values.cpuCores.trim().toLowerCase() === "auto"
+        ? { threads: 0, parallel: 1 }
+        : splitCores(parsePositiveInt(values.cpuCores, 2))),
       batchSize: parsePositiveInt(values.batchSize, 4),
       language: values.language === "auto" ? null : values.language,
       vocabulary: values.vocabulary.trim() === "" ? null : values.vocabulary.trim(),
@@ -462,17 +467,122 @@ export default async function plugin(bb: BbPluginApi) {
     return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
   }
 
+  const activeComposers = new Map<string, number>();
+
+  function pruneActiveComposers() {
+    const cutoff = Date.now() - COMPOSER_TTL_MS;
+    for (const [clientId, lastSeen] of activeComposers) {
+      if (lastSeen <= cutoff) activeComposers.delete(clientId);
+    }
+    const overflow = activeComposers.size - MAX_ACTIVE_COMPOSERS;
+    if (overflow > 0) {
+      const oldest = [...activeComposers].sort((a, b) => a[1] - b[1]).slice(0, overflow);
+      for (const [clientId] of oldest) activeComposers.delete(clientId);
+    }
+  }
+
+  function touchComposer(clientId: string) {
+    activeComposers.set(clientId, Date.now());
+    pruneActiveComposers();
+  }
+
+  function hasActiveComposer() {
+    pruneActiveComposers();
+    return activeComposers.size > 0;
+  }
+
+  const pendingDeliveries = new Map<string, PendingDictation>();
+  const claimedIds = new Set<string>();
+  let lastSnapshot = "";
+  let watcherTimer: ReturnType<typeof setInterval> | null = null;
+  let polling: Promise<void> | null = null;
+  let disposed = false;
+  let revision = 0;
+
+  const currentItems = () => Array.from(pendingDeliveries.values());
+
+  function syncWatcher() {
+    if (disposed) return;
+    const items = currentItems();
+    const running = items.some((item) => item.status === "running");
+    if (running && watcherTimer === null) {
+      watcherTimer = setInterval(() => void pollPending(), 1_500);
+    } else if (!running && watcherTimer !== null) {
+      clearInterval(watcherTimer);
+      watcherTimer = null;
+    }
+    const snapshot = JSON.stringify(items);
+    if (snapshot !== lastSnapshot) {
+      lastSnapshot = snapshot;
+      bb.realtime.publish("dictation-state", { items });
+    }
+  }
+
+  // Invalidate any poll started before a deletion, even if its item has
+  // not reached the banner yet. The CLI and the panel share this path.
+  async function deleteHistory(machine: string, id: string) {
+    const result = await host.call("voice.history.delete", { id }, { hostId: machine });
+    revision++;
+    if (pendingDeliveries.delete(id)) syncWatcher();
+    return result;
+  }
+
+  async function clearHistory(machine: string) {
+    const result = await host.call("voice.history.clear", {}, { hostId: machine });
+    revision++;
+    pendingDeliveries.clear();
+    syncWatcher();
+    return result;
+  }
+
+  function pollPending(): Promise<void> {
+    if (polling) return polling;
+    const before = revision;
+    polling = (async () => {
+      try {
+        const id = await hostId();
+        const { items } = await host.call("voice.pending", {}, { hostId: id, timeoutMs: 5_000 });
+        // Do not let a read started before a handoff or retry erase the new job.
+        if (disposed || before !== revision) return;
+        pendingDeliveries.clear();
+        for (const item of items) {
+          if (!claimedIds.has(item.id)) pendingDeliveries.set(item.id, item);
+        }
+        syncWatcher();
+      } catch {
+        // Keep the last snapshot while the recognition host reconnects.
+      } finally {
+        polling = null;
+      }
+    })();
+    return polling;
+  }
+
+  function trackRunning(id: string, piecesDone = 0, piecesTotal = 0) {
+    revision++;
+    claimedIds.delete(id);
+    pendingDeliveries.set(id, {
+      id, status: "running", createdAt: Date.now(), durationSec: null,
+      piecesDone, piecesTotal, text: "", error: null,
+    });
+    syncWatcher();
+  }
+
+  bb.onDispose(() => {
+    disposed = true;
+    if (watcherTimer !== null) clearInterval(watcherTimer);
+    watcherTimer = null;
+  });
+
   bb.experimental_aiServices.register({
     id: SERVICE_ID,
     displayName: "Voice Ink (local Whisper)",
-    // bb's own microphone button. The host answers with whatever is recognized
-    // before bb stops waiting and keeps the whole text in history.
+    // A connected composer can accept the full result after bb stops waiting.
     transcribe: async (audio, { signal, hint }) => {
       const started = Date.now();
       const id = await hostId();
       const audioBase64 = Buffer.from(await audio.arrayBuffer()).toString("base64");
-      // A second of the wait is left for the way back to bb.
-      const budget = Math.max(1_000, VOICE_WAIT_MS - 1_000 - (Date.now() - started));
+      const budget = Math.max(1_000, VOICE_WAIT_MS - 2_500 - (Date.now() - started));
       const result = await host.call(
         "voice.transcribeRecording",
         {
@@ -480,12 +590,17 @@ export default async function plugin(bb: BbPluginApi) {
           mimeType: audio.type === "" ? "application/octet-stream" : audio.type,
           prompt: hint,
           timeoutMs: budget,
+          allowHandoff: hasActiveComposer(),
         },
         // A host call fails after 30 seconds unless told otherwise, which a long
         // dictation outlasts; the host itself answers within `budget`.
         { hostId: id, signal, timeoutMs: budget + 5_000 },
       );
       if (!result.ok) throw new Error(result.message);
+      if (result.handedOff) {
+        trackRunning(result.entryId, result.piecesDone, result.piecesTotal);
+        return "";
+      }
       return result.text;
     },
     // Without a machine there is nothing to run the model on; bb then hides the
@@ -536,20 +651,50 @@ export default async function plugin(bb: BbPluginApi) {
     },
     transcribe_segment: async (input) => {
       const id = await hostId();
-      return host.call("voice.transcribeSegment", input, { hostId: id });
+      return host.call("voice.transcribeSegment", input, { hostId: id, timeoutMs: TRANSCRIBE_FILE_WAIT_MS });
+    },
+    dictation_register: async ({ clientId }) => {
+      touchComposer(clientId);
+      await pollPending();
+      return { items: currentItems() };
+    },
+    dictation_heartbeat: async ({ clientId }) => {
+      touchComposer(clientId);
+      return { ok: true as const };
+    },
+    dictation_unregister: async ({ clientId }) => {
+      activeComposers.delete(clientId);
+      pruneActiveComposers();
+      return { ok: true as const };
+    },
+    dictation_claim: async ({ entryId, action }) => {
+      const entry = pendingDeliveries.get(entryId);
+      if (claimedIds.has(entryId) || !entry ||
+          (action === "insert" && (entry.status !== "done" || !entry.text.trim()))) {
+        return { claimed: false, text: null };
+      }
+      // Claim synchronously, before any other tab can enter this handler.
+      claimedIds.add(entryId);
+      if (claimedIds.size > 10_000) claimedIds.delete(claimedIds.values().next().value!);
+      pendingDeliveries.delete(entryId);
+      syncWatcher();
+      const text = action === "insert" ? entry.text : null;
+      await hostId().then((id) => host.call("voice.history.markDelivered", {
+        id: entryId, chars: text?.length ?? 0, dismiss: action === "dismiss",
+      }, { hostId: id })).catch(() => {});
+      return { claimed: true, text };
+    },
+    history_retry: async ({ id }) => {
+      const result = await host.call("voice.history.retry", { id }, { hostId: await hostId(), timeoutMs: 10_000 });
+      if (result.ok) trackRunning(result.entryId);
+      return result;
     },
     history_list: async (input) => {
       const id = await hostId();
       return host.call("voice.history.list", input, { hostId: id });
     },
-    history_delete: async (input) => {
-      const id = await hostId();
-      return host.call("voice.history.delete", input, { hostId: id });
-    },
-    history_clear: async () => {
-      const id = await hostId();
-      return host.call("voice.history.clear", {}, { hostId: id });
-    },
+    history_delete: async ({ id }) => deleteHistory(await hostId(), id),
+    history_clear: async () => clearHistory(await hostId()),
     speak: async ({ text }) => speak(text),
     conversation_config: async () => {
       const values = await settings.get();
@@ -964,7 +1109,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "forget": {
           const id = await hostId();
           if (args.includes("--all")) {
-            const { removed } = await host.call("voice.history.clear", {}, { hostId: id });
+            const { removed } = await clearHistory(id);
             return reply({ removed }, `Deleted ${removed} dictation(s).`);
           }
           const wanted = args[0];
@@ -978,11 +1123,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (entry === undefined) {
             return { exitCode: 1, stderr: `No dictation starts with "${wanted}".` };
           }
-          const { removed } = await host.call(
-            "voice.history.delete",
-            { id: entry.id },
-            { hostId: id },
-          );
+          const { removed } = await deleteHistory(id, entry.id);
           return reply({ removed }, removed ? "Deleted." : "Nothing to delete.");
         }
 

@@ -2,11 +2,11 @@
 // program and model come from a registry, the server starts on its own port,
 // a long dictation goes in as pieces and comes back as paragraphs.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { zipSync } from "fflate";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EngineConfig } from "../contract";
 import { encodeWav16, SAMPLE_RATE } from "../src/audio";
 import { platformKey, promptFor, WhisperCppEngine } from "../src/whisper-cpp-engine";
@@ -21,7 +21,7 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
  */
 const FAKE_SERVER = `
 import { createServer } from "node:http";
-import { writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 // A server that ignores SIGTERM, so stopping it has to come to SIGKILL.
 process.on("SIGTERM", () => {});
@@ -37,6 +37,16 @@ createServer((req, res) => {
     const body = Buffer.concat(chunks);
     const text = body.toString("latin1");
     const field = (name) => { const m = new RegExp('name="' + name + '"\\\\r\\\\n\\\\r\\\\n([^\\\\r]*)').exec(text); return m ? m[1] : null; };
+    if (field("temperature") !== "0.2" || field("temperature_inc") !== "0" || field("best_of") !== "1") {
+      res.writeHead(400).end("incorrect decoding settings"); return;
+    }
+    const drop = join(dirname(process.argv[1]), "drop");
+    if (existsSync(drop)) {
+      renameSync(drop, drop + ".done");
+      req.socket.destroy();
+      process.exit(1);
+    }
+    writeFileSync(join(dirname(process.argv[1]), "threads"), args[args.indexOf("-t") + 1]);
     const riff = body.indexOf("RIFF");
     const dataSize = body.readUInt32LE(riff + 40);
     const seconds = (dataSize / 2 / 16000).toFixed(1);
@@ -92,6 +102,7 @@ let engine: WhisperCppEngine | null = null;
 const dirs: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await engine?.dispose();
   engine = null;
   await server?.close();
@@ -131,11 +142,11 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     dirs.push(dataDir);
     engine = new WhisperCppEngine({ dataDir, log: () => {}, retainWorker: () => ({ dispose: async () => {} }) });
     await engine.configure(
-      config({
+      { ...config({
         model: { url: `${server.registry}ggml-test.bin`, sha256: sha(model), parts: [] },
         runtimes: { [platformKey()]: { url: `${server.registry}engine.zip`, sha256: sha(archive) } },
         authHeader: `${TOKEN_HEADER}: ${TOKEN}`,
-      }),
+      }), threads: 0 },
     );
     expect(engine.status().assetsReady).toBe(false);
 
@@ -150,6 +161,7 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     expect(early.ok).toBe(false);
     await waitFor(() => engine?.status().assetsReady === true);
 
+    await waitFor(() => engine?.status().state === "ready");
     const warm = await engine.warmUp();
     expect(warm.state).toBe("ready");
     expect(warm.runtimePath?.endsWith("whisper-server")).toBe(true);
@@ -163,6 +175,14 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     });
     expect(short).toMatchObject({ ok: true, text: "piece 1.5s lang=ru prompt=yes model=ggml-test.bin" });
 
+    const runtime = dirname(warm.runtimePath!);
+    const threads = Number(readFileSync(join(runtime, "threads"), "utf8"));
+    expect(threads).toBeGreaterThanOrEqual(4);
+    expect(threads).toBeLessThanOrEqual(8);
+    const initialPid = readFileSync(join(runtime, "server.pid"), "utf8");
+    // Crash during the first piece. Only a restarted process can answer.
+    writeFileSync(join(runtime, "drop"), "");
+    const progress: Array<{ piecesDone: number; piecesTotal: number; partialText: string }> = [];
     const partials: string[] = [];
     const long = concat(tone(18), silence(2), tone(18), silence(0.5), tone(10));
     const result = await engine.transcribe({
@@ -171,9 +191,14 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
       language: null,
       prompt: null,
       timeoutMs: 20_000,
+      onProgress: (value) => progress.push(value),
       onSettled: (settled) => partials.push(settled.ok ? "settled" : settled.message),
     });
     expect(result.ok).toBe(true);
+    expect(readFileSync(join(runtime, "server.pid"), "utf8")).not.toBe(initialPid);
+    expect(progress.map((p) => [p.piecesDone, p.piecesTotal])).toEqual([[0, 3], [1, 3], [2, 3], [3, 3]]);
+    expect(progress[0].partialText).toBe("");
+    expect(progress.at(-1)?.partialText).toBe(result.ok && result.text);
     const paragraphs = result.ok ? result.text.split("\n\n") : [];
     // The two-second pause starts a paragraph; the half-second one does not.
     expect(paragraphs.length).toBe(2);
@@ -183,6 +208,13 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     // Stopping does not wait on a server that ignores SIGTERM.
     const pid = Number(readFileSync(join(dirname(warm.runtimePath as string), "server.pid"), "utf8"));
     expect(alive(pid)).toBe(true);
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"));
+    const timedOut = await engine.transcribe({
+      audioBase64: encodeWav16(tone(2)).toString("base64"),
+      mimeType: "audio/wav", language: null, prompt: null, timeoutMs: 10_000,
+    });
+    expect(timedOut).toMatchObject({ ok: false, message: expect.stringContaining("on one piece") });
+    expect(request).toHaveBeenCalledOnce();
     await engine.dispose();
     engine = null;
     expect(alive(pid)).toBe(false);
@@ -204,6 +236,8 @@ describe.skipIf(process.platform === "win32")("whisper.cpp engine", () => {
     );
     expect(engine.ensureFiles().assetsReady).toBe(false);
     await waitFor(() => engine?.status().assetsReady === true);
+    await waitFor(() => engine?.status().state === "idle" && engine.status().runtimePath !== null);
+    expect(engine.ensureFiles().state).toBe("idle");
     expect(server.storageLog.length).toBe(2);
   });
 

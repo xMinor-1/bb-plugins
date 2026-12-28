@@ -4,7 +4,7 @@
 // (a Python error, a worker exit). The code picks a sentence in the current
 // language; the detail follows it untranslated, since it is diagnostic output,
 // except for the few details the host writes itself, which are translated whole.
-import { defineMessages, messagesNow } from "@/lib/i18n";
+import { defineMessages, messagesNow } from "./i18n";
 
 const messages = defineMessages(
   {
