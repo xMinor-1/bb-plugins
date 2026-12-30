@@ -401,6 +401,18 @@ describe("compact viewport selection actions", () => {
     expect(touchActions).toEqual(desktopActions);
     expect(touchActions.every((action) => action.id !== null)).toBe(true);
   });
+
+  it("renders the selection bar as a floating overlay so it never shifts the list", async () => {
+    const slot = await mountCompactPanel();
+    fireEvent.click(within(rowFor(slot, NOTES.path)).getByRole("checkbox"));
+
+    const bar = slot.getByTestId("fm-selection-bar");
+    const scroll = slot.getByTestId("fm-scroll");
+    expect(bar.className).toContain("absolute");
+    expect(
+      Boolean(scroll.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
 });
 
 describe("row context menu (§8.2)", () => {
