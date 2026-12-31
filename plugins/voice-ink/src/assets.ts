@@ -23,6 +23,7 @@ import { chmod, mkdir, readdir, readFile, rename, rm, stat, statfs, truncate, wr
 import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
 
@@ -68,6 +69,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const MARKER = ".verified";
 /** How far a file in parts has been put together. */
 const ASSEMBLY = ".assembled";
+const PART_CONCURRENCY = 3;
 const MAX_REDIRECTS = 5;
 const ATTEMPTS = 3;
 /** Kept free on the disk beyond the file itself. */
@@ -159,8 +161,7 @@ export class AssetStore {
   }
 
   /**
-   * Fetch a file published in parts: each part is checked and appended to the
-   * whole, then removed, so the disk holds the whole plus one part at most.
+   * Fetch and check parts in parallel, then append and remove them in order.
    * Progress is kept in `.assembled`, so an interrupted run continues with the
    * next part. The whole is used only once its own sum matches.
    */
@@ -185,30 +186,52 @@ export class AssetStore {
       if (size >= 0) await truncate(whole, state.bytes);
 
       const count = spec.parts.length;
-      for (let index = state.done; index < count; index++) {
-        const part = spec.parts[index] as AssetSpec;
-        const partPath = join(dir, `part-${index + 1}`);
-        const before = state.bytes;
-        await this.fetchVerified(part, `${label}, part ${index + 1} of ${count}`, partPath, {
-          ...options,
-          // One bar for the whole: the parts are equal but the last one.
-          onProgress: (progress) =>
-            options.onProgress?.({
-              label,
-              doneBytes: before + progress.doneBytes,
-              totalBytes:
-                progress.totalBytes === null ? null : before + progress.totalBytes * (count - index),
-            }),
-        });
-        const partSize = (await stat(partPath)).size;
-        await ensureDiskSpace(dir, partSize);
-        await pipeline(createReadStream(partPath), createWriteStream(whole, { flags: "a" }));
-        state = { parts: fingerprint, done: index + 1, bytes: before + partSize };
-        await writeFile(statePath, JSON.stringify(state), "utf8");
-        await rm(partPath, { force: true });
+      const controller = new AbortController();
+      const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+      signal.throwIfAborted();
+      const report = partProgress(label, state, count, options.onProgress);
+      const staging = join(dir, ".parts");
+      await mkdir(staging, { recursive: true });
+      const ready = new Map<number, VerifiedPart>();
+      let next = state.done;
+      const worker = async () => {
+        while (next < count) {
+          signal.throwIfAborted();
+          const index = next++;
+          const path = join(staging, `part-${index + 1}`);
+          await this.fetchVerified(spec.parts[index], `${label}, part ${index + 1} of ${count}`, path, {
+            ...options,
+            signal,
+            onProgress: ({ doneBytes, totalBytes }) => report(index, doneBytes, totalBytes),
+          });
+          const size = (await stat(path)).size;
+          signal.throwIfAborted();
+          report(index, size, size);
+          ready.set(index, { path, size });
+
+          // Only the worker that filled the gap can advance the saved prefix.
+          if (index !== state.done) continue;
+          let part = ready.get(state.done);
+          while (part) {
+            signal.throwIfAborted();
+            ready.delete(state.done);
+            state = await appendPart(whole, state, part, signal);
+            part = ready.get(state.done);
+          }
+        }
+      };
+      const workers = Array.from({ length: Math.min(PART_CONCURRENCY, count - next) }, worker);
+      try {
+        await Promise.all(workers);
+      } catch (error) {
+        controller.abort();
+        await Promise.allSettled(workers);
+        throw error;
+      } finally {
+        await rm(staging, { recursive: true, force: true });
       }
 
-      const actual = await sha256File(whole);
+      const actual = await sha256File(whole, signal);
       if (actual !== spec.sha256) {
         await rm(whole, { force: true });
         await rm(statePath, { force: true });
@@ -217,7 +240,7 @@ export class AssetStore {
           true,
         );
       }
-      await renameWithRetry(whole, target);
+      await renameWithRetry(whole, target, signal);
       await rm(statePath, { force: true });
       await writeMarker(dir, { kind: "file", name });
       return target;
@@ -274,7 +297,7 @@ export class AssetStore {
       try {
         const resumed = await stat(part).then((info) => info.size > 0, () => false);
         await fetchTo(spec.url, part, label, options);
-        const actual = await sha256File(part);
+        const actual = await sha256File(part, options.signal);
         if (actual !== spec.sha256) {
           await rm(part, { force: true });
           // The start may be from an older file at the same address: one more
@@ -289,13 +312,13 @@ export class AssetStore {
             true,
           );
         }
-        await renameWithRetry(part, target);
+        await renameWithRetry(part, target, options.signal);
         return;
       } catch (error) {
         lastError = error;
         if (error instanceof AssetError && error.permanent) throw error;
         if (options.signal?.aborted) throw error;
-        if (attempt < ATTEMPTS) await delay(attempt * 3_000);
+        if (attempt < ATTEMPTS) await delay(attempt * 3_000, undefined, { signal: options.signal });
       }
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
@@ -321,7 +344,9 @@ async function fetchTo(url: string, part: string, label: string, options: FetchO
       throw new AssetError(`the ${label} file ${local} does not exist`, true);
     }
     await ensureDiskSpace(dirname(part), size);
-    await pipeline(createReadStream(local), progressCounter(label, 0, size, options), createWriteStream(part));
+    await pipeline(createReadStream(local), progressCounter(label, 0, size, options), createWriteStream(part), {
+      signal: options.signal,
+    });
     return;
   }
 
@@ -417,6 +442,39 @@ function httpError(status: number, label: string): AssetError {
   return new AssetError(`the ${label} download failed with HTTP ${status}`, status < 500 && status !== 429);
 }
 
+/** Count the saved prefix once and only new bytes on a retry of the same part. */
+function partProgress(label: string, saved: Assembly, count: number, onProgress: FetchOptions["onProgress"]) {
+  const received = new Map<number, number>();
+  const sizes = new Map<number, number>();
+  let doneBytes = saved.bytes;
+  let knownBytes = saved.bytes;
+  let estimate = saved.done ? saved.bytes / saved.done : 0;
+  let fraction = 0;
+  return (index: number, done: number, total: number | null) => {
+    if (!onProgress) return;
+    const previous = received.get(index) ?? 0;
+    if (done <= previous && total === sizes.get(index)) return;
+    if (done > previous) {
+      doneBytes += done - previous;
+      received.set(index, done);
+    }
+    if (total !== null) {
+      knownBytes += total - (sizes.get(index) ?? 0);
+      sizes.set(index, total);
+      // Split files normally have equal parts except for a shorter last one.
+      if (!estimate && index < count - 1) estimate = total;
+    }
+    const unknown = count - saved.done - sizes.size;
+    const totalBytes = unknown > 0 && !estimate ? null : knownBytes + Math.ceil(unknown * estimate);
+    if (totalBytes !== null && totalBytes > 0) {
+      // A larger than expected part can raise the estimate. Wait for the bar to catch up.
+      if (doneBytes / totalBytes < fraction || (unknown > 0 && doneBytes >= totalBytes)) return;
+      fraction = doneBytes / totalBytes;
+    }
+    onProgress({ label, doneBytes, totalBytes });
+  };
+}
+
 function progressCounter(label: string, start: number, total: number | null, options: FetchOptions): Transform {
   let done = start;
   let reported = 0;
@@ -455,9 +513,9 @@ async function ensureDiskSpace(dir: string, needed: number): Promise<void> {
 
 // --- files -----------------------------------------------------------------
 
-export async function sha256File(path: string): Promise<string> {
+export async function sha256File(path: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  await pipeline(createReadStream(path), hash);
+  await pipeline(createReadStream(path), hash, { signal });
   return hash.digest("hex");
 }
 
@@ -471,6 +529,29 @@ interface Assembly {
   parts: string;
   done: number;
   bytes: number;
+}
+
+interface VerifiedPart {
+  path: string;
+  size: number;
+}
+
+async function appendPart(whole: string, state: Assembly, part: VerifiedPart, signal: AbortSignal): Promise<Assembly> {
+  const dir = dirname(whole);
+  await ensureDiskSpace(dir, part.size);
+  const updated = { parts: state.parts, done: state.done + 1, bytes: state.bytes + part.size };
+  // Replace the checkpoint atomically so a crash cannot erase the previous one.
+  const checkpoint = join(dirname(part.path), ASSEMBLY);
+  try {
+    await pipeline(createReadStream(part.path), createWriteStream(whole, { flags: "a" }), { signal });
+    await writeFile(checkpoint, JSON.stringify(updated), "utf8");
+    await rename(checkpoint, join(dir, ASSEMBLY));
+  } catch (error) {
+    await truncate(whole, state.bytes).catch(() => {});
+    throw error;
+  }
+  await rm(part.path, { force: true });
+  return updated;
 }
 
 async function readAssembly(path: string, parts: string): Promise<Assembly> {
@@ -542,22 +623,19 @@ export function findFile(dir: string, name: string, depth = 2): string | null {
   return null;
 }
 
-async function renameWithRetry(from: string, to: string): Promise<void> {
+async function renameWithRetry(from: string, to: string, signal?: AbortSignal): Promise<void> {
   // A virus scanner may hold a fresh file for a moment on Windows.
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       await rm(to, { force: true });
       await rename(from, to);
       return;
     } catch (error) {
       if (attempt >= 5) throw error;
-      await delay(500 * (attempt + 1));
+      await delay(500 * (attempt + 1), undefined, { signal });
     }
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function mb(bytes: number): number {

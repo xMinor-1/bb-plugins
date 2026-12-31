@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zipSync } from "fflate";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssetError, AssetStore, extractZip, findFile } from "../src/assets";
 import { parseParts } from "../src/model-parts";
 import { startDownloadServer, TOKEN, TOKEN_HEADER, type DownloadServer } from "./download-server";
@@ -23,6 +23,7 @@ function tempDir(): string {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await server?.close();
   server = null;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -135,11 +136,131 @@ describe("files in parts", () => {
     return parts;
   }
 
+  function fixture(done = 0) {
+    const parts = ["abcd", "efgh", "ijkl", "mnop", "qrst", "uv"];
+    const spec = {
+      name: "m.bin",
+      sha256: sha(Buffer.from(parts.join(""))),
+      parts: parts.map((text, index) => ({ url: `https://example.invalid/${index}`, sha256: sha(Buffer.from(text)) })),
+    };
+    const root = tempDir();
+    const dir = join(root, spec.sha256);
+    const prefix = parts.slice(0, done).join("");
+    const state = { parts: spec.parts.map((part) => part.sha256).join(","), done, bytes: prefix.length };
+    if (done) {
+      mkdirSync(dir);
+      writeFileSync(join(dir, ".assembled"), JSON.stringify(state));
+      writeFileSync(join(dir, "m.bin.part"), prefix + "interrupted append");
+    }
+    return { store: new AssetStore(root), dir, spec, parts, state, prefix };
+  }
+
+  it("downloads up to three parts concurrently and assembles out-of-order results in index order", async () => {
+    const { store, spec, parts } = fixture();
+    const finished: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const index = Number(String(url).split("/").at(-1));
+      peak = Math.max(peak, ++active);
+      await gate;
+      // Hold the first request while the other workers finish later parts.
+      if (index === 0) await vi.waitFor(() => expect(finished).toContain(1));
+      finished.push(index);
+      active--;
+      return new Response(parts[index], { headers: { "content-length": String(parts[index].length) } });
+    });
+
+    const download = store.ensureParted(spec, "speech model", { authHeader: null });
+    try {
+      await vi.waitFor(() => expect(active).toBeGreaterThanOrEqual(2));
+    } finally {
+      release();
+    }
+    const path = await download;
+    expect(peak).toBeGreaterThanOrEqual(2);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(finished.indexOf(1)).toBeLessThan(finished.indexOf(0));
+    expect(readFileSync(path, "utf8")).toBe(parts.join(""));
+  });
+
+  it("requests only the missing parts and counts the saved prefix once", async () => {
+    const { store, spec, parts, prefix } = fixture(3);
+    const requested: number[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const index = Number(String(url).split("/").at(-1));
+      requested.push(index);
+      return new Response(parts[index]);
+    });
+    const seen: number[] = [];
+    const path = await store.ensureParted(spec, "speech model", {
+      authHeader: null,
+      onProgress: ({ doneBytes }) => seen.push(doneBytes),
+    });
+    expect(requested.sort()).toEqual([3, 4, 5]);
+    expect(seen[0]).toBeGreaterThan(prefix.length);
+    expect(seen.at(-1)).toBe(parts.join("").length);
+    expect(readFileSync(path, "utf8")).toBe(parts.join(""));
+  });
+
+  it("aborts both siblings on a bad part and removes partial downloads without losing the saved prefix", async () => {
+    const { store, spec, dir, prefix, state } = fixture(2);
+    const aborted: number[] = [];
+    const started: number[] = [];
+    let received = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const index = Number(String(url).split("/").at(-1));
+      started.push(index);
+      if (index === 3) {
+        await vi.waitFor(() => expect(received).toBe(prefix.length + 2));
+        return new Response("bad!");
+      }
+      init?.signal?.addEventListener("abort", () => aborted.push(index));
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1]));
+          // Leave each sibling mid-stream until the checksum failure cancels it.
+        },
+      }));
+    });
+    await expect(store.ensureParted(spec, "speech model", {
+      authHeader: null,
+      onProgress: ({ doneBytes }) => { received = doneBytes; },
+    })).rejects.toThrow(/part 4 of 6.*does not match its SHA-256/);
+    expect(started.sort()).toEqual([2, 3, 4]);
+    expect(aborted.sort()).toEqual([2, 4]);
+    expect(readdirSync(dir).sort()).toEqual([".assembled", "m.bin.part"]);
+    expect(readFileSync(join(dir, "m.bin.part"), "utf8")).toBe(prefix);
+    expect(JSON.parse(readFileSync(join(dir, ".assembled"), "utf8"))).toEqual(state);
+  });
+
+  it("propagates caller cancellation to every active request without starting more", async () => {
+    const { store, spec, dir } = fixture();
+    const caller = new AbortController();
+    const signals: AbortSignal[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+    const download = store.ensureParted(spec, "speech model", { authHeader: null, signal: caller.signal });
+    await vi.waitFor(() => expect(signals).toHaveLength(3));
+    caller.abort(new Error("download cancelled"));
+    await expect(download).rejects.toThrow("download cancelled");
+    expect(signals).toHaveLength(3);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
   it("puts a model together from parts, resuming a dropped one, and keeps only the whole", async () => {
     const model = randomBytes(5 * 1024 * 1024 + 123);
     const parts = split(model, 2 * 1024 * 1024);
     const files = Object.fromEntries(parts.map((part, index) => [`m.bin.part-${index}`, part]));
-    // The cut falls on the first part: it resumes with Range like any file.
+    // The first request to reach storage resumes with Range like any file.
     server = await startDownloadServer(files, { cutFirstAfterBytes: 1024 * 1024 });
     const root = tempDir();
     const store = new AssetStore(root);
@@ -157,6 +278,11 @@ describe("files in parts", () => {
     expect(sha(new Uint8Array(readFile(path)))).toBe(spec.sha256);
     expect(readdirSync(join(root, spec.sha256)).sort()).toEqual([".verified", "m.bin"]);
     expect(server.storageLog.some((entry) => entry.leaked)).toBe(false);
+    expect(server.storageLog.some((entry) => entry.range !== null)).toBe(true);
+    const bytes = seen.map(({ done }) => done);
+    expect(bytes).toEqual([...bytes].sort((a, b) => a - b));
+    const fractions = seen.flatMap(({ done, total }) => total === null ? [] : [done / total]);
+    expect(fractions).toEqual([...fractions].sort((a, b) => a - b));
     expect(seen.at(-1)).toEqual({ done: model.length, total: model.length });
     expect(store.presentFile({ url: "", sha256: spec.sha256 })).toBe(path);
   });
@@ -166,18 +292,30 @@ describe("files in parts", () => {
     const parts = split(model, 1024 * 1024);
     const files: Record<string, Buffer> = { "p0": parts[0] as Buffer, "p1": parts[1] as Buffer };
     server = await startDownloadServer(files);
-    const store = new AssetStore(tempDir());
+    const root = tempDir();
+    const store = new AssetStore(root);
     const spec = {
       sha256: sha(model),
       name: "m.bin",
       parts: parts.map((part, index) => ({ url: `${server?.registry}p${index}`, sha256: sha(part) })),
     };
+    // Make the interruption happen after two checkpoints, even with concurrent requests.
+    const request = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === spec.parts[2].url) {
+        await vi.waitFor(() => {
+          const saved = JSON.parse(readFileSync(join(root, spec.sha256, ".assembled"), "utf8"));
+          expect(saved).toMatchObject({ done: 2, bytes: 2 * 1024 * 1024 });
+        });
+      }
+      return request(url, init);
+    });
     await expect(store.ensureParted(spec, "speech model", { authHeader: header })).rejects.toThrow(/part 3 of 3 was not found/);
     files.p2 = parts[2] as Buffer;
     const path = await store.ensureParted(spec, "speech model", { authHeader: header });
     expect(sha(new Uint8Array(readFile(path)))).toBe(spec.sha256);
     // Parts one and two were fetched once.
-    expect(server.storageLog.map((entry) => entry.name)).toEqual(["p0", "p1", "p2", "p2"]);
+    expect(server.storageLog.map((entry) => entry.name).sort()).toEqual(["p0", "p1", "p2", "p2"]);
   });
 
   it("refuses parts that do not make the whole", async () => {
