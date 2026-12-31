@@ -81,6 +81,7 @@ function concat(...parts: Float32Array[]): Float32Array {
 const config = (whisperCpp: EngineConfig["whisperCpp"]): EngineConfig => ({
   engine: "whisper.cpp",
   whisperCpp,
+  tinyAsr: null,
   offline: false,
   model: "small",
   computeType: "int8",
