@@ -66,10 +66,8 @@ export class TinyAsrEngine {
 
   status(): EngineStatus {
     const assetsReady = this.presentAssets() !== null;
-    const offline = this.config?.offline && !assetsReady && !this.disposed;
     const download = this.progress;
     let message = this.message;
-    if (offline) message = "tinyasr files are missing and downloads are disabled in offline mode";
     if (download) {
       const percent = download.totalBytes ? Math.floor(100 * download.doneBytes / download.totalBytes) : null;
       message = `downloading ${download.label}${percent === null ? "" : `: ${percent}%`}`;
@@ -79,7 +77,7 @@ export class TinyAsrEngine {
       model: "en-ru-uk",
       pythonPath: null,
       runtimePath: null,
-      state: offline ? "failed" : download ? "loading" : this.state,
+      state: download ? "loading" : this.state,
       assetsReady,
       download,
       message,
@@ -90,7 +88,7 @@ export class TinyAsrEngine {
     const previous = this.config;
     this.config = config;
     const changed = JSON.stringify(previous?.tinyAsr) !== JSON.stringify(config.tinyAsr);
-    if (previous && (previous.offline !== config.offline || changed)) {
+    if (previous && changed) {
       await this.reset();
     } else if (previous?.idleUnloadMs !== config.idleUnloadMs) {
       this.scheduleIdleUnload();
@@ -176,7 +174,7 @@ export class TinyAsrEngine {
   }
 
   private startDownload(warm: boolean): void {
-    if (this.disposed || !this.config || this.config.offline) return;
+    if (this.disposed || !this.config) return;
     const settings = this.config.tinyAsr;
     if (!settings) {
       this.state = "failed";

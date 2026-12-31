@@ -212,7 +212,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "select",
       label: "Recognition engine",
       options: [...ENGINES],
-      experimental_optionLabels: { tinyasr: "tinyasr (WASM, experimental)" },
+      experimental_optionLabels: { tinyasr: "tinyasr (WASM)" },
       default: "faster-whisper",
     },
     model: {
@@ -259,10 +259,72 @@ export default async function plugin(bb: BbPluginApi) {
       default: "",
     },
     whisperCppLinuxX64Sha256: { type: "string", label: "SHA-256 of the Linux zip", default: "" },
+    tinyAsrWasmUrl: {
+      type: "string",
+      label: "tinyasr WASM URL (relaxed SIMD)",
+      default: TINYASR_ASSETS.wasm.url,
+    },
+    tinyAsrWasmSha256: {
+      type: "string",
+      label: "tinyasr WASM SHA-256 (relaxed SIMD)",
+      default: TINYASR_ASSETS.wasm.sha256,
+    },
+    tinyAsrWasmFallbackUrl: {
+      type: "string",
+      label: "tinyasr fallback WASM URL (SIMD)",
+      default: TINYASR_ASSETS.wasmFallback.url,
+    },
+    tinyAsrWasmFallbackSha256: {
+      type: "string",
+      label: "tinyasr fallback WASM SHA-256 (SIMD)",
+      default: TINYASR_ASSETS.wasmFallback.sha256,
+    },
+    tinyAsrModelUrl: {
+      type: "string",
+      label: "tinyasr speech recognition model URL",
+      default: TINYASR_ASSETS.model.url,
+    },
+    tinyAsrModelSha256: {
+      type: "string",
+      label: "tinyasr speech recognition model SHA-256",
+      default: TINYASR_ASSETS.model.sha256,
+    },
+    tinyAsrVadUrl: {
+      type: "string",
+      label: "tinyasr voice activity detection model URL",
+      default: TINYASR_ASSETS.vad.url,
+    },
+    tinyAsrVadSha256: {
+      type: "string",
+      label: "tinyasr voice activity detection model SHA-256",
+      default: TINYASR_ASSETS.vad.sha256,
+    },
+    tinyAsrParaUrl: {
+      type: "string",
+      label: "tinyasr paragraph model URL (optional)",
+      description: "Clear this URL to disable paragraphing.",
+      default: TINYASR_ASSETS.para.url,
+    },
+    tinyAsrParaSha256: {
+      type: "string",
+      label: "tinyasr paragraph model SHA-256 (optional model)",
+      default: TINYASR_ASSETS.para.sha256,
+    },
+    tinyAsrLidUrl: {
+      type: "string",
+      label: "tinyasr language detection model URL (optional)",
+      description: "Clear this URL to disable language auto-detection. Auto then uses Russian.",
+      default: TINYASR_ASSETS.lid.url,
+    },
+    tinyAsrLidSha256: {
+      type: "string",
+      label: "tinyasr language detection model SHA-256 (optional model)",
+      default: TINYASR_ASSETS.lid.sha256,
+    },
     downloadHeader: {
       type: "string",
       label: "Header sent with the downloads, if the server needs one (Name: value)",
-      description: "Clear credentials for other servers before selecting tinyasr. Its downloads use raw.githubusercontent.com.",
+      description: "Sent to each configured download origin. Clear private credentials before using any public URL, including the default tinyasr URLs on raw.githubusercontent.com.",
       secret: true,
     },
     // Off keeps every word on this machine: no transcript cleanup by an online
@@ -432,7 +494,18 @@ export default async function plugin(bb: BbPluginApi) {
     const authHeader = values.downloadHeader?.trim() || null;
     return {
       engine,
-      tinyAsr: engine === "tinyasr" ? { ...TINYASR_ASSETS, authHeader } : null,
+      tinyAsr:
+        engine === "tinyasr"
+          ? {
+              wasm: spec(values.tinyAsrWasmUrl, values.tinyAsrWasmSha256),
+              wasmFallback: spec(values.tinyAsrWasmFallbackUrl, values.tinyAsrWasmFallbackSha256),
+              model: spec(values.tinyAsrModelUrl, values.tinyAsrModelSha256),
+              vad: spec(values.tinyAsrVadUrl, values.tinyAsrVadSha256),
+              para: values.tinyAsrParaUrl.trim() === "" ? null : spec(values.tinyAsrParaUrl, values.tinyAsrParaSha256),
+              lid: values.tinyAsrLidUrl.trim() === "" ? null : spec(values.tinyAsrLidUrl, values.tinyAsrLidSha256),
+              authHeader,
+            }
+          : null,
       whisperCpp:
         engine === "whisper.cpp"
           ? {

@@ -86,6 +86,35 @@ it.each(["whisper.cpp", "tinyasr"])("requests missing %s files at startup withou
     { hostId: "host", timeoutMs: 5_000 });
 });
 
+it("maps all tinyasr download settings and disables only the optional models with blank URLs", async () => {
+  const settings: Record<string, unknown> = {
+    engine: "tinyasr", onlineServices: false, cleanup: "groq", downloadHeader: " Test: header ",
+  };
+  const expected: Record<string, unknown> = { authHeader: "Test: header" };
+  const slots = ["wasm", "wasmFallback", "model", "vad", "para", "lid"];
+  for (const [index, slot] of slots.entries()) {
+    const key = "tinyAsr" + slot[0].toUpperCase() + slot.slice(1);
+    const url = "https://example.org/" + slot;
+    const sha256 = "abcdef"[index].repeat(64);
+    settings[key + "Url"] = ` ${url} `;
+    settings[key + "Sha256"] = ` ${sha256.toUpperCase()} `;
+    expected[slot] = { url, sha256 };
+  }
+  const { call, start } = await setup(settings);
+  call.mockResolvedValue({ assetsReady: true });
+  const configure = async () => {
+    await start();
+    return engineConfigSchema.parse(call.mock.lastCall![1].config);
+  };
+  const config = await configure();
+  expect(config).toMatchObject({ engine: "tinyasr", offline: true, polish: { provider: "off" } });
+  expect(config.tinyAsr).toEqual(expected);
+  settings.tinyAsrParaUrl = "  ";
+  expect((await configure()).tinyAsr).toEqual({ ...expected, para: null });
+  settings.tinyAsrLidUrl = "";
+  expect((await configure()).tinyAsr).toEqual({ ...expected, para: null, lid: null });
+});
+
 it("reports tinyasr files in the CLI and keeps the Whisper settings across engine changes", async () => {
   const settings = { engine: "tinyasr", model: "medium", downloadHeader: " Test: header " };
   const { call, cli, start } = await setup(settings);

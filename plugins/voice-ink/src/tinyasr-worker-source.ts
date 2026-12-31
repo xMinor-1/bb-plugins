@@ -27,6 +27,7 @@ const { gunzipSync } = require("node:zlib");
 const append = ${appendWords.toString()};
 const CHUNK = 80_000;
 const ERROR_SIZE = 512;
+const MAX_UNPACK_BYTES = 256 * 1024 * 1024;
 let api;
 let model;
 let lid = 0;
@@ -34,7 +35,7 @@ let languages;
 
 function readModel(path) {
   const bytes = readFileSync(path);
-  return bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes;
+  return bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes, { maxOutputLength: MAX_UNPACK_BYTES }) : bytes;
 }
 
 // Every allocation and every recognition step can detach the previous buffer.

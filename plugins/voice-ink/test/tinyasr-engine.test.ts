@@ -76,10 +76,10 @@ const files = {
   vad: Buffer.from("vad"),
 };
 
-function settings(base: string): TinyAsrConfig {
+function settings(base: string, assets = files): TinyAsrConfig {
   const spec = (name: keyof typeof files) => ({
     url: base + name,
-    sha256: createHash("sha256").update(files[name]).digest("hex"),
+    sha256: createHash("sha256").update(assets[name]).digest("hex"),
   });
   return {
     wasm: spec("wasm"), wasmFallback: spec("wasmFallback"), model: spec("model"), vad: spec("vad"),
@@ -96,7 +96,7 @@ it("joins words, attached punctuation, lines and paragraphs across batch boundar
 });
 
 it("reads older config files and defaults the optional tinyasr models to null", () => {
-  expect(engineConfigSchema.parse(legacy)).toMatchObject({ ...legacy, tinyAsr: null });
+  expect(engineConfigSchema.parse(legacy)).toMatchObject({ ...legacy, tinyAsr: null, offline: false });
   const tinyAsr = settings("https://example.org/");
   const config = { ...legacy, engine: "tinyasr", tinyAsr: { ...tinyAsr, lid: undefined, para: undefined } };
   expect(engineConfigSchema.parse(config)).toMatchObject({ tinyAsr, whisperCpp: null, model: legacy.model });
@@ -108,14 +108,14 @@ describe("tinyasr engine", () => {
   let engine: TinyAsrEngine;
   let dataDir: string;
 
-  async function setup() {
-    server = await startDownloadServer(files);
+  async function setup(assets = files) {
+    server = await startDownloadServer(assets);
     dataDir = await mkdtemp(join(tmpdir(), "voice-tinyasr-"));
     const release = vi.fn(async () => {});
     const retainWorker = vi.fn(() => ({ dispose: release }));
     const log = vi.fn();
     engine = new TinyAsrEngine({ dataDir, log, retainWorker });
-    const tinyAsr = settings(server.registry);
+    const tinyAsr = settings(server.registry, assets);
     const config = engineConfigSchema.parse({ ...legacy, engine: "tinyasr", tinyAsr });
     return { tinyAsr, config, release, retainWorker, log };
   }
@@ -189,6 +189,21 @@ describe("tinyasr engine", () => {
     await vi.waitFor(() => expect(engine.status().state).toBe("ready"));
   });
 
+  it("reports the gzip error when a verified model expands beyond 256 MiB", async () => {
+    // Concatenate gzip members to avoid allocating the full model in the test process.
+    const block = gzipSync(Buffer.alloc(1024 * 1024));
+    const model = Buffer.concat([...Array(256).fill(block), gzipSync("x")]);
+    const { config, release } = await setup({ ...files, model });
+    await engine.configure(config);
+    await engine.warmUp();
+    await vi.waitFor(() => {
+      expect(engine.status()).toMatchObject({
+        state: "failed", assetsReady: true, message: expect.stringMatching(/larger than 268435456 bytes/),
+      });
+      expect(release).toHaveBeenCalledOnce();
+    }, { timeout: 5000 });
+  }, 10000);
+
   it("cancels a pending download on disposal without warming or retrying", async () => {
     const { config, retainWorker, release } = await setup();
     await engine.configure(config);
@@ -199,18 +214,29 @@ describe("tinyasr engine", () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
-  it("refuses downloads offline, then reuses verified files offline after idle retirement", async () => {
+  it("skips both optional downloads and uses Russian for auto when para and lid are null", async () => {
+    const { config, tinyAsr } = await setup();
+    await engine.configure({ ...config, tinyAsr: { ...tinyAsr, para: null, lid: null } });
+    engine.ensureFiles();
+    await vi.waitFor(() => expect(engine.status().assetsReady).toBe(true));
+    expect(await engine.transcribe({
+      audioBase64: encodeWav16(new Float32Array(16)).toString("base64"),
+      language: null, prompt: null, mimeType: "audio/wav", timeoutMs: 5_000,
+    })).toMatchObject({ ok: true, text: "ru Name 16 done" });
+    expect(server.storageLog.map(({ name }) => name)).toEqual(["wasm", "wasmFallback", "model", "vad"]);
+  });
+
+  it("downloads configured files with online services off and reuses them after idle retirement without a server", async () => {
     const { config, release, retainWorker } = await setup();
     const offline = { ...config, offline: true };
-    await engine.configure(offline);
-    expect(await engine.warmUp()).toMatchObject({ state: "failed", message: expect.stringContaining("offline") });
-    expect(engine.ensureFiles().assetsReady).toBe(false);
-    expect(retainWorker).not.toHaveBeenCalled();
-    expect(server.storageLog).toHaveLength(0);
-    await engine.configure(config);
-    await engine.warmUp();
+    expect(await engine.configure(offline)).toMatchObject({ state: "idle", assetsReady: false });
+    expect(await engine.warmUp()).toMatchObject({ state: "loading", assetsReady: false });
     await vi.waitFor(() => expect(engine.status().state).toBe("ready"));
-    await engine.configure({ ...config, idleUnloadMs: 10 });
+    expect(server.storageLog.map(({ name }) => name)).toEqual(Object.keys(files));
+    await server.close();
+    expect((await engine.configure(config)).state).toBe("ready");
+    expect((await engine.configure({ ...offline, idleUnloadMs: 10 })).state).toBe("ready");
+    expect(release).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(engine.status()).toMatchObject({ state: "idle", assetsReady: true });
     await engine.configure(offline);

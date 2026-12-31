@@ -47,10 +47,7 @@ export const engineConfigSchema = z
     engine: z.enum(ENGINES).default("faster-whisper"),
     whisperCpp: whisperCppConfigSchema.nullable().default(null),
     tinyAsr: tinyAsrConfigSchema.nullable().default(null),
-    /**
-     * Online features are off: faster-whisper loads its models from the local
-     * cache only and tinyasr requires its files to be cached too.
-     */
+    /** Online features are off: faster-whisper loads its models from the local cache only. */
     offline: z.boolean().default(false),
     /** faster-whisper model name or a local CTranslate2 directory. */
     model: z.string().min(1),

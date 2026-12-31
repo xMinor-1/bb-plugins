@@ -66,7 +66,7 @@ export async function startDownloadServer(
     }
     response.end(slice);
   });
-  await listen(storage, "localhost");
+  await listen(storage, "127.0.0.2");
   const storagePort = (storage.address() as AddressInfo).port;
 
   const registry = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -75,8 +75,8 @@ export async function startDownloadServer(
       return;
     }
     const name = (request.url ?? "").replace(/^\/pkg\//, "");
-    // `localhost` is another origin than 127.0.0.1: the token must stay behind.
-    response.writeHead(302, { location: options.redirectTo ?? `http://localhost:${storagePort}/blob/${name}` }).end();
+    // The storage origin must never receive the registry token.
+    response.writeHead(302, { location: options.redirectTo ?? `http://127.0.0.2:${storagePort}/blob/${name}` }).end();
   });
   await listen(registry, "127.0.0.1");
   const registryPort = (registry.address() as AddressInfo).port;
