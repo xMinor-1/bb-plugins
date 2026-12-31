@@ -1,18 +1,20 @@
 # Voice Ink
 
-Dictate into bb's composer with a Whisper model running on your own machine.
+Dictate into bb's composer with a speech model running on your own machine.
 No account, no API key, no audio leaving the box.
 
 bb routes voice transcription to whichever plugin registers an AI service of
 kind `voice`. Out of the box that is the Codex plugin, so the microphone button
 disappears when Codex is disabled. This plugin registers its own service and
-answers it from one of two engines running next to bb:
+answers it from one of three engines running next to bb:
 
 - **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** (default) —
   Python, with a local punctuation pass on top;
 - **[whisper.cpp](https://github.com/ggml-org/whisper.cpp)** — the engine
   VoiceInk uses on the Mac: a downloaded program and model, no Python at all.
   See [The whisper.cpp engine](#the-whispercpp-engine).
+- **[tinyasr](https://github.com/dkaraush/tinyasr)** runs on the CPU in
+  WebAssembly and recognizes English, Russian and Ukrainian.
 
 ## What you get
 
@@ -31,6 +33,10 @@ answers it from one of two engines running next to bb:
 Interface: English and Russian — switch with **EN | RU** in the History panel header.
 
 ## Requirements
+
+With **tinyasr**, the host needs WebAssembly SIMD and about 42 MB for the
+default downloads. Clear private download credentials before using the
+[public defaults](#the-tinyasr-engine).
 
 With **whisper.cpp**: nothing to install. The plugin downloads the program and
 the model itself (about 550 MB), and needs that much free disk space.
@@ -59,7 +65,7 @@ bb voice-ink warmup          # load the model now instead of on the first phrase
 ```
 
 To also take over bb's built-in microphone button, pick **Voice Ink (local
-Whisper)** for voice input in Settings → AI services, or run either of:
+speech recognition)** for voice input in Settings → AI services, or run either of:
 
 ```sh
 bb voice-ink enable
@@ -68,6 +74,41 @@ bb settings ai-services set voice voice-ink
 
 The model comes from the plugin's settings. Needs bb 0.46 or newer; older bb
 read the `BB_TRANSCRIPTION` config key instead.
+
+## The tinyasr engine
+
+Set **Recognition engine** to **tinyasr (WASM)**. Voice Ink runs recognition
+in a local CPU worker, with no Python or GPU required. The worker uses relaxed
+SIMD when supported and falls back to standard SIMD.
+
+The six default files come from [this pinned tinyasr revision](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84).
+Voice Ink verifies each download against its pinned SHA-256 and reuses the
+verified files in `<host data dir>/tinyasr/` on later starts.
+
+| Default file | URL setting | SHA-256 setting |
+|---|---|---|
+| `web/tinyasr-relaxed.wasm` | `tinyAsrWasmUrl` | `tinyAsrWasmSha256` |
+| `web/tinyasr.wasm` | `tinyAsrWasmFallbackUrl` | `tinyAsrWasmFallbackSha256` |
+| `models/en-ru-uk.tzf.gz` | `tinyAsrModelUrl` | `tinyAsrModelSha256` |
+| `models/silero_vad.onnx.gz` | `tinyAsrVadUrl` | `tinyAsrVadSha256` |
+| `models/tinypar.tpar.gz` (optional) | `tinyAsrParaUrl` | `tinyAsrParaSha256` |
+| `models/tinylid.bin.gz` (optional) | `tinyAsrLidUrl` | `tinyAsrLidSha256` |
+
+Both WASM files, the speech model and the voice activity detector are required.
+Clear `tinyAsrParaUrl` to skip the paragraph model and disable paragraphing.
+Clear `tinyAsrLidUrl` to skip the language model and disable auto-detection.
+With the detector enabled, `auto` chooses English or Russian once per recording.
+It uses Russian if detection is disabled or fails. Select `uk` for Ukrainian.
+
+For a mirror, set each URL to an HTTPS address, a loopback HTTP address,
+a `file:` URL or an absolute path on the host. Keep the default checksums
+for identical copies. For replacements, use the SHA-256 of the file as served,
+before decompression. Each gzip model can expand to at most 256 MiB.
+
+**Clear private credentials in `downloadHeader` before using any public URL.**
+The defaults on `raw.githubusercontent.com` need no header. Voice Ink sends
+the header to every configured download server, even when `onlineServices`
+is off. Redirects to another origin do not receive it.
 
 ## The whisper.cpp engine
 
@@ -146,20 +187,18 @@ seconds), so it cannot hold every later dictation behind it.
 
 ## Online features off
 
-**Allow features that send text to online services** (on by default) switches
-off, when cleared, everything that would reach out on its own, whatever the
-other settings say:
+Turning off **Allow features that send text to online services**
+(`onlineServices`, on by default) disables these features.
 
-- the transcript cleanup with a language model and the conversation mode's
-  quick voice;
-- a speech service for spoken replies that is not on this machine (the text of
-  agent replies would go there);
-- faster-whisper's own model downloads: its recognition and punctuation models
-  load from the local cache only (`HF_HUB_OFFLINE=1`), so a model that was
-  never downloaded reports an error instead of fetching it.
+- Transcript cleanup with a language model and the conversation mode's quick voice.
+- Remote speech services that would receive the text of agent replies.
+- Automatic model downloads from Hugging Face by faster-whisper. Recognition and
+  punctuation models load from the local cache only (`HF_HUB_OFFLINE=1`).
+  A missing model results in an error.
 
-The whisper.cpp downloads still happen: they go only to the addresses in the
-settings. Audio never leaves the machine in either case.
+Both tinyasr and whisper.cpp still fetch missing files from their configured
+addresses, including public defaults. To avoid external requests, point all
+enabled downloads at local files or an intranet mirror. Recognition stays local.
 
 ## Setup check for other plugins
 
@@ -264,14 +303,15 @@ turns the whole thing off, which also stops the recordings from being written.
 
 | setting | what it does |
 |---|---|
-| Recognition engine | `faster-whisper` (default) or `whisper.cpp` |
+| Recognition engine | `faster-whisper` (default), `whisper.cpp` or `tinyasr` (WASM) |
 | Model (faster-whisper) | `small`, `medium` or `large-v3-turbo` |
 | whisper.cpp model address, SHA-256 | the ggml `.bin` file and the sum of the whole file |
 | whisper.cpp model in parts | one part per line: address and SHA-256; used instead of the single address when set |
 | whisper.cpp program for macOS / Windows / Linux, SHA-256 | the zip for each kind of machine and its sum; empty means none for that kind |
-| Header sent with the downloads | `Name: value`, secret; sent to the configured origin only |
-| Allow features that send text to online services | off disables transcript cleanup, the quick voice, a speech service on another machine and faster-whisper's own downloads |
-| Spoken language | `auto`, `ru`, `en` — naming the language avoids misdetection on short phrases |
+| tinyasr URLs and SHA-256 checksums | [Two WASM files and four models](#the-tinyasr-engine), including two optional models |
+| Header sent with the downloads | Secret `Name: value` sent to each configured download origin |
+| Allow features that send text to online services | Turning this off disables transcript cleanup, quick voice, remote speech services and automatic faster-whisper model downloads |
+| Spoken language | `auto`, `ru`, `en`, `uk` — naming the language avoids misdetection on short phrases |
 | Vocabulary hints | names and terms fed to the model as context, one line |
 | Precision | `int8` (CPU), `int8_float32`, `float32` |
 | CPU cores recognition may use | a number (default `2`) or `auto` for half the recognition host’s logical CPUs, rounded down and limited to 4–8 threads |
@@ -428,6 +468,8 @@ src/host.ts      the bb.host entry, running on the machine bb runs on
 src/history.ts   recordings and transcripts on disk, and their retention
 src/jobs.ts      one job per recording, shared by callers, partial text on timeout
 src/whisper-cpp-engine.ts  whisper-server: downloads, start, pieces, paragraphs
+src/tinyasr-engine.ts  tinyasr downloads, worker lifecycle and recognition queue
+src/tinyasr-worker-source.ts  embedded WebAssembly worker and word formatting
 src/assets.ts    resumable, sum-checked downloads (whole or in parts) and their store
 src/model-parts.ts  reading the model-in-parts setting
 src/audio.ts     WebM/Ogg Opus and WAV to 16 kHz mono, without ffmpeg
@@ -436,9 +478,9 @@ python/worker.py resident faster-whisper process, model kept in memory
 python/tts_server.py  text-to-speech service for spoken replies (see above)
 ```
 
-Both engines keep the model in memory between phrases and unload it after five
+All engines keep the model in memory between phrases and unload it after five
 idle minutes by default. The next dictation takes a few extra seconds to load
-the model. With whisper.cpp, missing files download in the background at startup.
+the model. With whisper.cpp and tinyasr, missing files download in the background at startup.
 
 The daemon may still stop the host worker (and with it the model) on its own.
 The configuration is therefore mirrored to `<host data dir>/config.json`: a

@@ -24,20 +24,30 @@ export const whisperCppConfigSchema = z
   .strict();
 export type WhisperCppConfig = z.infer<typeof whisperCppConfigSchema>;
 
-export const ENGINES = ["faster-whisper", "whisper.cpp"] as const;
+export const tinyAsrConfigSchema = z
+  .object({
+    wasm: assetSpecSchema,
+    wasmFallback: assetSpecSchema,
+    model: assetSpecSchema,
+    vad: assetSpecSchema,
+    para: assetSpecSchema.nullable().default(null),
+    lid: assetSpecSchema.nullable().default(null),
+    authHeader: z.string().nullable(),
+  })
+  .strict();
+export type TinyAsrConfig = z.infer<typeof tinyAsrConfigSchema>;
+
+export const ENGINES = ["faster-whisper", "whisper.cpp", "tinyasr"] as const;
 export type EngineKind = (typeof ENGINES)[number];
 
 /** How the worker should be run; the server owns these, the host applies them. */
 export const engineConfigSchema = z
   .object({
-    /** Which recognizer runs: Python with faster-whisper, or whisper.cpp's server. */
+    /** The selected recognizer and its downloads, if any. */
     engine: z.enum(ENGINES).default("faster-whisper"),
-    /** Downloads for the whisper.cpp engine; null when the other engine is chosen. */
     whisperCpp: whisperCppConfigSchema.nullable().default(null),
-    /**
-     * Online features are off: faster-whisper loads its models from the local
-     * cache only and never fetches them from Hugging Face on its own.
-     */
+    tinyAsr: tinyAsrConfigSchema.nullable().default(null),
+    /** Online features are off: faster-whisper loads its models from the local cache only. */
     offline: z.boolean().default(false),
     /** faster-whisper model name or a local CTranslate2 directory. */
     model: z.string().min(1),
@@ -117,7 +127,7 @@ export const engineStatusSchema = z
     runtimePath: z.string().nullable(),
     /**
      * Whether a dictation could start now without a download: Python found, or
-     * the whisper.cpp program and model checked. The model may still need loading.
+     * all engine files checked. The model may still need loading.
      */
     assetsReady: z.boolean(),
     /** A download in progress, for the status line and the setup page. */
@@ -215,7 +225,7 @@ export const voiceHostContract = defineRpcContract({
   },
   "voice.status": {
     /**
-     * `ensureFiles`: bb's readiness poll — whisper.cpp files that are missing
+     * `ensureFiles`: bb's readiness poll — engine files that are missing
      * (a fresh worker, a failed download whose retry is due) start downloading.
      */
     input: z.object({ warmUp: z.boolean(), ensureFiles: z.boolean().optional() }).strict(),

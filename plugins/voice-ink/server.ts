@@ -2,11 +2,11 @@
 //
 // bb sends voice input to the AI service picked for it in Settings → AI
 // services (or `bb settings ai-services set voice voice-ink`). This plugin
-// registers one and answers it from a Whisper model running on the machine bb
+// registers one and answers it from a speech model running on the machine bb
 // runs on: no account, no API key, no audio leaving the box.
 //
-// The heavy lifting happens in the `bb.host` entry (src/host.ts), which keeps a
-// Python worker with the model resident in memory. This file owns settings, the
+// The heavy lifting happens in the `bb.host` entry (src/host.ts), which keeps
+// the model resident in memory. This file owns settings, the
 // CLI, and the RPC the composer button calls.
 import { readFile, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
@@ -92,6 +92,34 @@ const DEFAULT_WHISPER_CPP_MODEL_SHA256 = "394221709cd5ad1f40c46e6031ca61bce88931
 const DEFAULT_WHISPER_CPP_WINDOWS_URL =
   "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip";
 const DEFAULT_WHISPER_CPP_WINDOWS_SHA256 = "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb";
+
+const TINYASR_BASE = "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84";
+const TINYASR_ASSETS = {
+  wasm: {
+    url: `${TINYASR_BASE}/web/tinyasr-relaxed.wasm`,
+    sha256: "02f5b68c069a71596817992adfdfeb1657e979b39fdb9463c48ecbef7acf1e1d",
+  },
+  wasmFallback: {
+    url: `${TINYASR_BASE}/web/tinyasr.wasm`,
+    sha256: "feaf674f85b66ff80243397f3c10f103d5eef92ffae277490601ea45af2eb0e7",
+  },
+  model: {
+    url: `${TINYASR_BASE}/models/en-ru-uk.tzf.gz`,
+    sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+  },
+  vad: {
+    url: `${TINYASR_BASE}/models/silero_vad.onnx.gz`,
+    sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+  },
+  para: {
+    url: `${TINYASR_BASE}/models/tinypar.tpar.gz`,
+    sha256: "e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c",
+  },
+  lid: {
+    url: `${TINYASR_BASE}/models/tinylid.bin.gz`,
+    sha256: "3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79",
+  },
+};
 
 /** The onboarding answer for a build's setup page, shared with the other plugins of this repository. */
 const setupStatusContract = defineRpcContract({
@@ -180,12 +208,11 @@ function parseNonNegativeInt(value: string, fallback: number): number {
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
-    // whisper.cpp needs nothing installed: the plugin downloads the program and
-    // the model from the addresses below and checks their SHA-256.
     engine: {
       type: "select",
       label: "Recognition engine",
       options: [...ENGINES],
+      experimental_optionLabels: { tinyasr: "tinyasr (WASM)" },
       default: "faster-whisper",
     },
     model: {
@@ -232,9 +259,72 @@ export default async function plugin(bb: BbPluginApi) {
       default: "",
     },
     whisperCppLinuxX64Sha256: { type: "string", label: "SHA-256 of the Linux zip", default: "" },
+    tinyAsrWasmUrl: {
+      type: "string",
+      label: "tinyasr WASM URL (relaxed SIMD)",
+      default: TINYASR_ASSETS.wasm.url,
+    },
+    tinyAsrWasmSha256: {
+      type: "string",
+      label: "tinyasr WASM SHA-256 (relaxed SIMD)",
+      default: TINYASR_ASSETS.wasm.sha256,
+    },
+    tinyAsrWasmFallbackUrl: {
+      type: "string",
+      label: "tinyasr fallback WASM URL (SIMD)",
+      default: TINYASR_ASSETS.wasmFallback.url,
+    },
+    tinyAsrWasmFallbackSha256: {
+      type: "string",
+      label: "tinyasr fallback WASM SHA-256 (SIMD)",
+      default: TINYASR_ASSETS.wasmFallback.sha256,
+    },
+    tinyAsrModelUrl: {
+      type: "string",
+      label: "tinyasr speech recognition model URL",
+      default: TINYASR_ASSETS.model.url,
+    },
+    tinyAsrModelSha256: {
+      type: "string",
+      label: "tinyasr speech recognition model SHA-256",
+      default: TINYASR_ASSETS.model.sha256,
+    },
+    tinyAsrVadUrl: {
+      type: "string",
+      label: "tinyasr voice activity detection model URL",
+      default: TINYASR_ASSETS.vad.url,
+    },
+    tinyAsrVadSha256: {
+      type: "string",
+      label: "tinyasr voice activity detection model SHA-256",
+      default: TINYASR_ASSETS.vad.sha256,
+    },
+    tinyAsrParaUrl: {
+      type: "string",
+      label: "tinyasr paragraph model URL (optional)",
+      description: "Clear this URL to disable paragraphing.",
+      default: TINYASR_ASSETS.para.url,
+    },
+    tinyAsrParaSha256: {
+      type: "string",
+      label: "tinyasr paragraph model SHA-256 (optional model)",
+      default: TINYASR_ASSETS.para.sha256,
+    },
+    tinyAsrLidUrl: {
+      type: "string",
+      label: "tinyasr language detection model URL (optional)",
+      description: "Clear this URL to disable language auto-detection. Auto then uses Russian.",
+      default: TINYASR_ASSETS.lid.url,
+    },
+    tinyAsrLidSha256: {
+      type: "string",
+      label: "tinyasr language detection model SHA-256 (optional model)",
+      default: TINYASR_ASSETS.lid.sha256,
+    },
     downloadHeader: {
       type: "string",
       label: "Header sent with the downloads, if the server needs one (Name: value)",
+      description: "Sent to each configured download origin. Clear private credentials before using any public URL, including the default tinyasr URLs on raw.githubusercontent.com.",
       secret: true,
     },
     // Off keeps every word on this machine: no transcript cleanup by an online
@@ -247,7 +337,7 @@ export default async function plugin(bb: BbPluginApi) {
     language: {
       type: "select",
       label: "Spoken language",
-      options: ["auto", "ru", "en"],
+      options: ["auto", "ru", "en", "uk"],
       default: "auto",
     },
     vocabulary: {
@@ -400,9 +490,22 @@ export default async function plugin(bb: BbPluginApi) {
       url: url.trim(),
       sha256: sha256.trim().toLowerCase(),
     });
-    const engine = values.engine === "whisper.cpp" ? "whisper.cpp" : "faster-whisper";
+    const engine = values.engine === "whisper.cpp" || values.engine === "tinyasr" ? values.engine : "faster-whisper";
+    const authHeader = values.downloadHeader?.trim() || null;
     return {
       engine,
+      tinyAsr:
+        engine === "tinyasr"
+          ? {
+              wasm: spec(values.tinyAsrWasmUrl, values.tinyAsrWasmSha256),
+              wasmFallback: spec(values.tinyAsrWasmFallbackUrl, values.tinyAsrWasmFallbackSha256),
+              model: spec(values.tinyAsrModelUrl, values.tinyAsrModelSha256),
+              vad: spec(values.tinyAsrVadUrl, values.tinyAsrVadSha256),
+              para: values.tinyAsrParaUrl.trim() === "" ? null : spec(values.tinyAsrParaUrl, values.tinyAsrParaSha256),
+              lid: values.tinyAsrLidUrl.trim() === "" ? null : spec(values.tinyAsrLidUrl, values.tinyAsrLidSha256),
+              authHeader,
+            }
+          : null,
       whisperCpp:
         engine === "whisper.cpp"
           ? {
@@ -415,7 +518,7 @@ export default async function plugin(bb: BbPluginApi) {
                 "win32-x64": spec(values.whisperCppWindowsX64Url, values.whisperCppWindowsX64Sha256),
                 "linux-x64": spec(values.whisperCppLinuxX64Url, values.whisperCppLinuxX64Sha256),
               },
-              authHeader: values.downloadHeader?.trim() ? values.downloadHeader.trim() : null,
+              authHeader,
             }
           : null,
       offline: !values.onlineServices,
@@ -472,7 +575,7 @@ export default async function plugin(bb: BbPluginApi) {
       // the first start, outlasts the 30 seconds a host call gets by default.
       return host.call("voice.status", { warmUp: true }, { hostId: id, timeoutMs: WARMUP_WAIT_MS });
     }
-    if (ensureFiles && config.engine === "whisper.cpp" && !status.assetsReady) {
+    if (ensureFiles && config.engine !== "faster-whisper" && !status.assetsReady) {
       return host.call("voice.status", { warmUp: false, ensureFiles: true }, { hostId: id, timeoutMs: 5_000 });
     }
     return status;
@@ -589,7 +692,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.experimental_aiServices.register({
     id: SERVICE_ID,
-    displayName: "Voice Ink (local Whisper)",
+    displayName: "Voice Ink (local speech recognition)",
     // A connected composer can accept the full result after bb stops waiting.
     transcribe: async (audio, { signal, hint }) => {
       const started = Date.now();
@@ -626,13 +729,13 @@ export default async function plugin(bb: BbPluginApi) {
     },
     // Without a machine there is nothing to run the model on; bb then hides the
     // microphone instead of offering a button that can only fail. With
-    // whisper.cpp, so is a program or model that is not downloaded yet; the
+    // whisper.cpp and tinyasr, missing downloads also hide the button. The
     // poll itself starts a download that is missing or due for another try.
     // faster-whisper has nothing to download first: its button stays.
     status: async () => {
       try {
         const id = await hostId();
-        if ((await settings.get()).engine !== "whisper.cpp") return { ready: true };
+        if ((await settings.get()).engine === "faster-whisper") return { ready: true };
         const status = await host.call(
           "voice.status",
           { warmUp: false, ensureFiles: true },
@@ -1035,7 +1138,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "warmup": {
           const status = await applyConfig(command === "warmup");
           const lines = [`engine: ${status.engine}`, `state:  ${status.state}`, `model:  ${status.model ?? "-"}`];
-          if (status.engine === "whisper.cpp") {
+          if (status.engine !== "faster-whisper") {
             lines.push(`files:  ${status.assetsReady ? "downloaded and checked" : "not downloaded yet"}`);
             if (status.runtimePath !== null) lines.push(`server: ${status.runtimePath}`);
           } else {

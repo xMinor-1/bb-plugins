@@ -42,7 +42,8 @@ async function setup(overrides: Record<string, unknown> = {}) {
   const transcribe = () => service.mock.calls[0][0].transcribe(new Blob(["audio"]), { hint: null });
   const configure = background.mock.calls.find(([name]) => name === "configure")![1];
   return {
-    call, publish, rpc, transcribe, cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0],
+    call, publish, rpc, transcribe, status: service.mock.calls[0][0].status,
+    cli: cli.mock.calls[0][0].run, dispose: dispose.mock.calls[0][0],
     start: () => configure.start(new AbortController().signal), change: onChange.mock.calls[0][0], readSettings,
   };
 }
@@ -69,8 +70,8 @@ it("configures recognition on demand by default and preloads only when enabled",
   expect(call).toHaveBeenLastCalledWith("voice.status", { warmUp: true }, { hostId: "host", timeoutMs: 180_000 });
 });
 
-it("requests missing whisper.cpp files at startup without starting recognition", async () => {
-  const { call, start } = await setup({ engine: "whisper.cpp" });
+it.each(["whisper.cpp", "tinyasr"])("requests missing %s files at startup without starting recognition", async (engine) => {
+  const { call, start, status } = await setup({ engine });
   call.mockResolvedValueOnce({ assetsReady: false });
   await start();
   expect(call.mock.calls[0][1].config).toMatchObject({ warmOnStart: false, idleUnloadMs: 300_000 });
@@ -79,6 +80,65 @@ it("requests missing whisper.cpp files at startup without starting recognition",
   call.mockClear().mockResolvedValueOnce({ assetsReady: true });
   await start();
   expect(call).toHaveBeenCalledOnce();
+  call.mockResolvedValueOnce({ assetsReady: false, message: "downloading" });
+  expect(await status()).toEqual({ ready: false, message: "downloading" });
+  expect(call).toHaveBeenLastCalledWith("voice.status", { warmUp: false, ensureFiles: true },
+    { hostId: "host", timeoutMs: 5_000 });
+});
+
+it("maps all tinyasr download settings and disables only the optional models with blank URLs", async () => {
+  const settings: Record<string, unknown> = {
+    engine: "tinyasr", onlineServices: false, cleanup: "groq", downloadHeader: " Test: header ",
+  };
+  const expected: Record<string, unknown> = { authHeader: "Test: header" };
+  const slots = ["wasm", "wasmFallback", "model", "vad", "para", "lid"];
+  for (const [index, slot] of slots.entries()) {
+    const key = "tinyAsr" + slot[0].toUpperCase() + slot.slice(1);
+    const url = "https://example.org/" + slot;
+    const sha256 = "abcdef"[index].repeat(64);
+    settings[key + "Url"] = ` ${url} `;
+    settings[key + "Sha256"] = ` ${sha256.toUpperCase()} `;
+    expected[slot] = { url, sha256 };
+  }
+  const { call, start } = await setup(settings);
+  call.mockResolvedValue({ assetsReady: true });
+  const configure = async () => {
+    await start();
+    return engineConfigSchema.parse(call.mock.lastCall![1].config);
+  };
+  const config = await configure();
+  expect(config).toMatchObject({ engine: "tinyasr", offline: true, polish: { provider: "off" } });
+  expect(config.tinyAsr).toEqual(expected);
+  settings.tinyAsrParaUrl = "  ";
+  expect((await configure()).tinyAsr).toEqual({ ...expected, para: null });
+  settings.tinyAsrLidUrl = "";
+  expect((await configure()).tinyAsr).toEqual({ ...expected, para: null, lid: null });
+});
+
+it("reports tinyasr files in the CLI and keeps the Whisper settings across engine changes", async () => {
+  const settings = { engine: "tinyasr", model: "medium", downloadHeader: " Test: header " };
+  const { call, cli, start } = await setup(settings);
+  call.mockResolvedValue({
+    engine: "tinyasr", model: "en-ru-uk", state: "ready", assetsReady: true, runtimePath: null, message: null,
+  });
+  for (const command of ["status", "warmup"]) {
+    const { stdout } = await cli([command]);
+    expect(stdout).toContain("engine: tinyasr");
+    expect(stdout).toContain("model:  en-ru-uk");
+    expect(stdout).toContain("files:  downloaded and checked");
+    expect(stdout).not.toMatch(/python:|server:/);
+  }
+  const config = () => engineConfigSchema.parse(call.mock.calls.findLast(([name]) => name === "voice.configure")![1].config);
+  expect(config()).toMatchObject({
+    engine: "tinyasr", model: "medium", whisperCpp: null,
+    tinyAsr: { authHeader: "Test: header", lid: { url: expect.stringMatching(/tinylid\.bin\.gz$/) } },
+  });
+  settings.engine = "whisper.cpp";
+  await start();
+  expect(config()).toMatchObject({ tinyAsr: null, whisperCpp: { authHeader: "Test: header" } });
+  settings.engine = "faster-whisper";
+  await start();
+  expect(config()).toMatchObject({ engine: "faster-whisper", model: "medium", whisperCpp: null, tinyAsr: null });
 });
 
 it("retries a failed registration poll, skips an empty queue and polls again after a retry", async () => {

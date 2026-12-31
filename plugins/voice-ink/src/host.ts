@@ -18,6 +18,7 @@ import type { TranscribeArgs } from "./jobs.js";
 import { TranscriptHistory } from "./history.js";
 import { polishTranscript } from "./polish.js";
 import { QuickVoice } from "./quick-voice.js";
+import { TinyAsrEngine } from "./tinyasr-engine.js";
 import { WhisperCppEngine } from "./whisper-cpp-engine.js";
 import { WhisperEngine } from "./whisper-engine.js";
 import { WORKER_SOURCE } from "./worker-source.js";
@@ -41,6 +42,7 @@ const TIMEOUT_GRACE_MS = 500;
 const DEFAULT_CONFIG: EngineConfig = {
   engine: "faster-whisper",
   whisperCpp: null,
+  tinyAsr: null,
   offline: false,
   model: "small",
   computeType: "int8",
@@ -75,8 +77,7 @@ interface HostContext {
   experimental_retainWorker(): { dispose(): Promise<void> };
 }
 
-/** Either recognizer; both answer the same calls. */
-type Engine = WhisperEngine | WhisperCppEngine;
+type Engine = WhisperEngine | WhisperCppEngine | TinyAsrEngine;
 
 let engine: Engine | null = null;
 let preparing: Promise<Engine> | null = null;
@@ -89,6 +90,7 @@ let history: TranscriptHistory | null = null;
 let activeContext: HostContext | null = null;
 
 function kindOf(running: Engine): EngineConfig["engine"] {
+  if (running instanceof TinyAsrEngine) return "tinyasr";
   return running instanceof WhisperCppEngine ? "whisper.cpp" : "faster-whisper";
 }
 
@@ -122,6 +124,8 @@ async function engineFor(context: HostContext, desired?: EngineConfig): Promise<
     let created: Engine;
     if (config.engine === "whisper.cpp") {
       created = new WhisperCppEngine({ dataDir, log, retainWorker });
+    } else if (config.engine === "tinyasr") {
+      created = new TinyAsrEngine({ dataDir, log, retainWorker });
     } else {
       // Rewritten every time the worker starts, so a plugin update always runs
       // its own Python and never a stale copy from an earlier install.
@@ -406,7 +410,7 @@ export default experimental_defineHostEntry({
     "voice.status": async ({ warmUp, ensureFiles }, context): Promise<EngineStatus> => {
       const active = await engineFor(context as HostContext);
       if (warmUp) return active.warmUp();
-      return ensureFiles === true && active instanceof WhisperCppEngine ? active.ensureFiles() : active.status();
+      return ensureFiles === true && "ensureFiles" in active ? active.ensureFiles() : active.status();
     },
 
     "voice.last": async (_input, context): Promise<{ text: string | null }> => {
