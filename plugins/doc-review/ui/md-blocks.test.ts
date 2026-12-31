@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { documentRoot, findHeading, narrowLines, rewriteImages, splitBlocks } from "./md-blocks";
+import { documentRelativePath, documentRoot, findHeading, narrowLines, rewriteImages, splitBlocks } from "./md-blocks";
 
 const SOURCE = [
   "---", // 1
@@ -54,6 +54,13 @@ describe("narrowLines", () => {
   it("falls back to the block range when nothing matches", () => {
     expect(narrowLines(lines, { start: 10, end: 11 }, "unrelated")).toEqual({ start: 10, end: 11 });
   });
+
+  it("maps a rendered wikilink alias back to its original source line", () => {
+    expect(narrowLines(["See [[guides/Setup|the guide]]."], { start: 1, end: 1 }, "the guide")).toEqual({
+      start: 1,
+      end: 1,
+    });
+  });
 });
 
 describe("rewriteImages", () => {
@@ -106,11 +113,19 @@ describe("documentRoot", () => {
     expect(documentRoot("/srv/repo/docs/plan.md", "docs/plan.md")).toBe("/srv/repo");
     expect(documentRoot("/srv/repo/docs/plan.md", "./docs/plan.md")).toBe("/srv/repo");
     expect(documentRoot("/plan.md", "plan.md")).toBe("/");
+    expect(documentRoot("C:\\repo\\notes\\Home.md", "notes/Home.md")).toBe("C:/repo");
+    expect(documentRoot("C:\\Repo\\notes\\Home.md", "NOTES/home.md")).toBe("C:/Repo");
   });
 
   it("refuses paths that do not line up", () => {
     expect(documentRoot("/srv/repo/docs/plan.md", "other/plan.md")).toBeNull();
     expect(documentRoot("/srv/repo/myplan.md", "plan.md")).toBeNull();
     expect(documentRoot("/srv/repo/plan.md", "")).toBeNull();
+  });
+
+  it("keeps successive documents relative to the opener root", () => {
+    expect(documentRelativePath("C:\\repo\\notes\\guides\\Setup.md", "C:/repo")).toBe("notes/guides/Setup.md");
+    expect(documentRelativePath("C:\\Repo\\notes\\Guide.md", "c:/repo")).toBe("notes/Guide.md");
+    expect(documentRelativePath("/srv/other/Guide.md", "/srv/repo")).toBeNull();
   });
 });

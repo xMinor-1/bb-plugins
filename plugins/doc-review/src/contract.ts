@@ -282,6 +282,11 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: z.object({ doc: docSchema }),
   },
+  /** Resolve an Obsidian-style note path from an already open Markdown document. */
+  "wiki.open": {
+    input: z.object({ docId: z.string().min(1), target: z.string().min(1).max(512) }).strict(),
+    output: z.object({ doc: docSchema }),
+  },
   /**
    * Files attached to the thread's messages, newest first; with `seq`, the
    * files on that message.

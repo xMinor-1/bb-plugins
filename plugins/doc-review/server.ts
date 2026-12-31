@@ -19,7 +19,7 @@ import { rpcContract, type Capture, type RecentDocument } from "./src/contract.j
 import { reviewCli } from "./src/cli.js";
 import { createAttachments } from "./src/attachments.js";
 import { createExchange } from "./src/exchange.js";
-import { DocFiles, PREVIEW_LEASE_MS } from "./src/files.js";
+import { DocFiles, normalizeAbsolute, PREVIEW_LEASE_MS } from "./src/files.js";
 import { BRIDGE_SCRIPT, HTML_SANDBOX, injectIntoHtml } from "./src/html-bridge.js";
 import { acceptsGzip, HtmlPageCache, preparePage } from "./src/html-pages.js";
 import { buildHandoffMessage } from "./src/message.js";
@@ -44,6 +44,7 @@ import {
   type Located,
   type MissingLibreOffice,
 } from "./src/viewer.js";
+import { resolveLocalWikiTarget } from "./src/wiki.js";
 
 export { rpcContract };
 export type { RpcContract } from "./src/contract.js";
@@ -446,6 +447,19 @@ export default async function plugin(bb: BbPluginApi) {
       const dto = await toDto(doc, await currentVersion(doc));
       if (remember) await rememberDocument(doc);
       return { doc: dto };
+    },
+
+    async "wiki.open"({ docId, target }) {
+      const source = requireDoc(docId);
+      if (source.kind !== "md") throw new Error("Wiki links can only be opened from a Markdown document.");
+      // A remote document path belongs to its host. Never reinterpret it as a
+      // local server path merely because both happen to use familiar syntax.
+      if (source.hostId !== null) {
+        throw new Error("Wiki links for Markdown files on another host are not supported yet.");
+      }
+      const absPath = normalizeAbsolute(await resolveLocalWikiTarget(source.absPath, target));
+      const doc = store.upsertDoc(null, absPath, "md");
+      return { doc: await toDto(doc, await currentVersion(doc)) };
     },
 
     async "doc.get"({ docId }) {
